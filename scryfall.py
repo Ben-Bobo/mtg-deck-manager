@@ -1,0 +1,219 @@
+"""Fetches card details from Scryfall and caches them in SQLite.
+
+Scryfall asks for 50-100ms between requests and a descriptive User-Agent.
+The collection endpoint takes up to 75 IDs at a time, so a full collection
+enriches in a few dozen requests rather than a few thousand.
+"""
+
+import json
+import threading
+import time
+
+import httpx
+
+import db
+
+API = "https://api.scryfall.com"
+HEADERS = {
+    "User-Agent": "LocalMTGDeckManager/1.0",
+    "Accept": "application/json",
+}
+BATCH_SIZE = 75
+REQUEST_DELAY = 0.12
+
+# Progress is polled by the UI while enrichment runs in the background.
+progress = {"running": False, "done": 0, "total": 0, "errors": 0, "message": "Idle"}
+_lock = threading.Lock()
+
+
+def _store(card):
+    """Write one Scryfall card object into the cards table."""
+    images = card.get("image_uris") or {}
+    faces = card.get("card_faces") or []
+
+    # Double-faced cards keep images on the faces instead of the top level.
+    if not images and faces:
+        images = faces[0].get("image_uris") or {}
+
+    mana_cost = card.get("mana_cost")
+    oracle = card.get("oracle_text")
+    if faces and not mana_cost:
+        mana_cost = " // ".join(f.get("mana_cost", "") for f in faces).strip(" /")
+    if faces and not oracle:
+        oracle = "\n//\n".join(f.get("oracle_text", "") for f in faces)
+
+    db.execute(
+        """
+        INSERT INTO cards (
+            scryfall_id, name, set_code, set_name, collector_number, rarity,
+            mana_cost, cmc, type_line, oracle_text, power, toughness,
+            colors, color_identity, keywords, legalities,
+            image_small, image_normal, price_usd, scryfall_uri, layout,
+            card_faces, enriched, enrich_error
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,NULL)
+        ON CONFLICT(scryfall_id) DO UPDATE SET
+            name=excluded.name, set_code=excluded.set_code,
+            set_name=excluded.set_name, collector_number=excluded.collector_number,
+            rarity=excluded.rarity, mana_cost=excluded.mana_cost, cmc=excluded.cmc,
+            type_line=excluded.type_line, oracle_text=excluded.oracle_text,
+            power=excluded.power, toughness=excluded.toughness,
+            colors=excluded.colors, color_identity=excluded.color_identity,
+            keywords=excluded.keywords, legalities=excluded.legalities,
+            image_small=excluded.image_small, image_normal=excluded.image_normal,
+            price_usd=excluded.price_usd, scryfall_uri=excluded.scryfall_uri,
+            layout=excluded.layout, card_faces=excluded.card_faces,
+            enriched=1, enrich_error=NULL
+        """,
+        (
+            card.get("id"),
+            card.get("name"),
+            (card.get("set") or "").upper(),
+            card.get("set_name"),
+            card.get("collector_number"),
+            card.get("rarity"),
+            mana_cost,
+            card.get("cmc") or 0,
+            card.get("type_line"),
+            oracle,
+            card.get("power"),
+            card.get("toughness"),
+            json.dumps(card.get("colors") or []),
+            json.dumps(card.get("color_identity") or []),
+            json.dumps(card.get("keywords") or []),
+            json.dumps(card.get("legalities") or {}),
+            images.get("small"),
+            images.get("normal"),
+            (card.get("prices") or {}).get("usd"),
+            card.get("scryfall_uri"),
+            card.get("layout"),
+            json.dumps(faces) if faces else None,
+        ),
+    )
+
+
+def pending_ids():
+    rows = db.query(
+        """
+        SELECT DISTINCT ci.scryfall_id
+        FROM collection_items ci
+        LEFT JOIN cards c ON c.scryfall_id = ci.scryfall_id
+        WHERE c.scryfall_id IS NULL OR c.enriched = 0
+        """
+    )
+    return [r["scryfall_id"] for r in rows]
+
+
+def enrich_all(force=False):
+    """Fetch every card the collection references but hasn't cached yet."""
+    with _lock:
+        if progress["running"]:
+            return progress
+
+    if force:
+        db.execute("UPDATE cards SET enriched = 0")
+
+    ids = pending_ids()
+    progress.update(
+        running=True, done=0, total=len(ids), errors=0,
+        message=f"Looking up {len(ids)} cards" if ids else "Everything is up to date",
+    )
+
+    if not ids:
+        progress["running"] = False
+        return progress
+
+    thread = threading.Thread(target=_run, args=(ids,), daemon=True)
+    thread.start()
+    return progress
+
+
+def _run(ids):
+    try:
+        with httpx.Client(headers=HEADERS, timeout=30) as client:
+            for start in range(0, len(ids), BATCH_SIZE):
+                batch = ids[start:start + BATCH_SIZE]
+                identifiers = [{"id": i} for i in batch]
+                try:
+                    resp = client.post(
+                        f"{API}/cards/collection", json={"identifiers": identifiers}
+                    )
+                    resp.raise_for_status()
+                    payload = resp.json()
+
+                    for card in payload.get("data", []):
+                        _store(card)
+
+                    # Scryfall returns anything it couldn't match separately.
+                    for miss in payload.get("not_found", []):
+                        missed_id = miss.get("id")
+                        progress["errors"] += 1
+                        db.execute(
+                            """INSERT INTO cards (scryfall_id, name, enriched, enrich_error)
+                               VALUES (?, ?, 0, 'Not found on Scryfall')
+                               ON CONFLICT(scryfall_id) DO UPDATE SET
+                                 enrich_error = 'Not found on Scryfall'""",
+                            (missed_id, _name_for(missed_id)),
+                        )
+                except Exception as exc:  # noqa: BLE001 - keep going on partial failure
+                    progress["errors"] += len(batch)
+                    progress["message"] = f"Batch failed: {exc}"
+
+                progress["done"] = min(start + BATCH_SIZE, len(ids))
+                progress["message"] = f"Looked up {progress['done']} of {len(ids)} cards"
+                time.sleep(REQUEST_DELAY)
+    finally:
+        progress["running"] = False
+        # Commanders can only be spotted once type lines are known.
+        try:
+            _detect_commanders()
+        except Exception:  # noqa: BLE001 - detection is best-effort
+            pass
+        if progress["errors"]:
+            progress["message"] = (
+                f"Finished with {progress['errors']} card(s) Scryfall couldn't match"
+            )
+        else:
+            progress["message"] = f"Cached {progress['done']} cards"
+
+
+def _detect_commanders():
+    """Fill in a commander for any deck that doesn't have one yet."""
+    import importer
+
+    decks = db.query(
+        """SELECT d.id FROM decks d
+           WHERE d.format = 'commander'
+             AND NOT EXISTS (
+               SELECT 1 FROM deck_cards dc
+               WHERE dc.deck_id = d.id AND dc.is_commander = 1
+             )"""
+    )
+    for deck in decks:
+        importer.guess_commander(deck["id"])
+
+
+def _name_for(scryfall_id):
+    row = db.query_one(
+        "SELECT name FROM collection_items WHERE scryfall_id = ? LIMIT 1",
+        (scryfall_id,),
+    )
+    return row["name"] if row else "Unknown card"
+
+
+def search_by_name(name):
+    """Look up a card by name for adding cards that aren't in the collection."""
+    with httpx.Client(headers=HEADERS, timeout=20) as client:
+        resp = client.get(f"{API}/cards/named", params={"fuzzy": name})
+        if resp.status_code != 200:
+            return None
+        card = resp.json()
+        _store(card)
+        return card
+
+
+def autocomplete(partial):
+    with httpx.Client(headers=HEADERS, timeout=15) as client:
+        resp = client.get(f"{API}/cards/autocomplete", params={"q": partial})
+        if resp.status_code != 200:
+            return []
+        return resp.json().get("data", [])

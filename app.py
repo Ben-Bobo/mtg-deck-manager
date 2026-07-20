@@ -1,0 +1,849 @@
+"""Local web server for the MTG collection and deck manager."""
+
+import json
+import re
+from pathlib import Path
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+import db
+import importer
+import lab
+import paths
+import scryfall
+import updates
+
+BASE = Path(__file__).parent
+app = FastAPI(title="Deck Manager")
+
+
+@app.on_event("startup")
+def startup():
+    db.init_db()
+
+
+# ---------------------------------------------------------------- collection
+
+@app.post("/api/import")
+async def import_csv(file: UploadFile = File(...)):
+    raw = await file.read()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+
+    rows, error = importer.parse_csv(text)
+    if error:
+        raise HTTPException(400, error)
+    if not rows:
+        raise HTTPException(400, "That file has a header but no card rows.")
+
+    result = importer.import_rows(rows, file.filename or "upload.csv")
+    scryfall.enrich_all()
+    return result
+
+
+@app.get("/api/collection")
+def collection(q: str = "", color: str = "", type_filter: str = "",
+               deck: str = "", unassigned: bool = False,
+               sort: str = "name", limit: int = 200, offset: int = 0):
+    where, params = ["1=1"], []
+
+    if q:
+        where.append("(c.name LIKE ? OR c.type_line LIKE ? OR c.oracle_text LIKE ?)")
+        params += [f"%{q}%"] * 3
+    if type_filter:
+        where.append("c.type_line LIKE ?")
+        params.append(f"%{type_filter}%")
+    if color:
+        # Match any of the requested colors within the card's identity.
+        clauses = [f"c.color_identity LIKE '%\"{ch}\"%'" for ch in color if ch in "WUBRG"]
+        if "C" in color:
+            clauses.append("c.color_identity = '[]'")
+        if clauses:
+            where.append("(" + " OR ".join(clauses) + ")")
+
+    order = {
+        "name": "c.name",
+        "cmc": "c.cmc, c.name",
+        "quantity": "owned DESC, c.name",
+        "price": "CAST(c.price_usd AS REAL) DESC, c.name",
+    }.get(sort, "c.name")
+
+    sql = f"""
+        SELECT c.scryfall_id, c.name, c.set_code, c.rarity, c.mana_cost, c.cmc,
+               c.type_line, c.oracle_text, c.color_identity, c.image_small,
+               c.price_usd, c.enriched,
+               SUM(ci.quantity) AS owned
+        FROM collection_items ci
+        JOIN cards c ON c.scryfall_id = ci.scryfall_id
+        WHERE {' AND '.join(where)}
+        GROUP BY c.scryfall_id
+        ORDER BY {order}
+        LIMIT ? OFFSET ?
+    """
+    rows = db.query(sql, (*params, limit, offset))
+
+    # Attach every deck each printing appears in.
+    assignments = db.query(
+        """SELECT dc.scryfall_id, d.id AS deck_id, d.name AS deck_name, dc.quantity
+           FROM deck_cards dc JOIN decks d ON d.id = dc.deck_id"""
+    )
+    by_card = {}
+    for a in assignments:
+        by_card.setdefault(a["scryfall_id"], []).append(a)
+
+    out = []
+    for row in rows:
+        row["color_identity"] = db.jload(row["color_identity"], [])
+        row["decks"] = by_card.get(row["scryfall_id"], [])
+        row["assigned"] = sum(d["quantity"] for d in row["decks"])
+        row["free"] = max(0, (row["owned"] or 0) - row["assigned"])
+        if unassigned and row["assigned"]:
+            continue
+        if deck and not any(str(d["deck_id"]) == deck for d in row["decks"]):
+            continue
+        out.append(row)
+
+    totals = db.query_one(
+        """SELECT COUNT(DISTINCT scryfall_id) AS printings,
+                  SUM(quantity) AS copies FROM collection_items"""
+    )
+    return {"cards": out, "totals": totals}
+
+
+@app.get("/api/card/{scryfall_id}")
+def card_detail(scryfall_id: str):
+    card = db.query_one("SELECT * FROM cards WHERE scryfall_id = ?", (scryfall_id,))
+    if not card:
+        raise HTTPException(404, "No card with that id.")
+    for key in ("colors", "color_identity", "keywords"):
+        card[key] = db.jload(card.get(key), [])
+    card["legalities"] = db.jload(card.get("legalities"), {})
+    card["copies"] = db.query(
+        """SELECT foil, condition, language, quantity, binder_name
+           FROM collection_items WHERE scryfall_id = ?""",
+        (scryfall_id,),
+    )
+    card["decks"] = db.query(
+        """SELECT d.id, d.name, dc.quantity, dc.is_commander
+           FROM deck_cards dc JOIN decks d ON d.id = dc.deck_id
+           WHERE dc.scryfall_id = ?""",
+        (scryfall_id,),
+    )
+    return card
+
+
+# --------------------------------------------------------------------- decks
+
+class DeckIn(BaseModel):
+    name: str
+    format: str = "commander"
+    notes: str = ""
+
+
+class DeckPatch(BaseModel):
+    name: str | None = None
+    notes: str | None = None
+    format: str | None = None
+
+
+class CardIn(BaseModel):
+    scryfall_id: str | None = None
+    name: str | None = None
+    quantity: int = 1
+    is_commander: bool = False
+    category: str = ""
+
+
+@app.get("/api/decks")
+def list_decks():
+    decks = db.query(
+        """SELECT d.*,
+                  (SELECT COALESCE(SUM(quantity), 0) FROM deck_cards
+                   WHERE deck_id = d.id) AS card_count
+           FROM decks d ORDER BY d.name"""
+    )
+    for deck in decks:
+        commander = db.query_one(
+            """SELECT dc.name, c.color_identity, c.image_small
+               FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+               WHERE dc.deck_id = ? AND dc.is_commander = 1 LIMIT 1""",
+            (deck["id"],),
+        )
+        deck["commander"] = commander["name"] if commander else None
+        deck["commander_art"] = commander["image_small"] if commander else None
+        deck["color_identity"] = (
+            db.jload(commander["color_identity"], []) if commander else []
+        )
+    return decks
+
+
+@app.post("/api/decks")
+def create_deck(payload: DeckIn):
+    existing = db.query_one("SELECT id FROM decks WHERE name = ?", (payload.name,))
+    if existing:
+        raise HTTPException(400, f"A deck named \"{payload.name}\" already exists.")
+    cur = db.execute(
+        "INSERT INTO decks (name, format, notes, source) VALUES (?,?,?,'app')",
+        (payload.name, payload.format, payload.notes),
+    )
+    return {"id": cur.lastrowid}
+
+
+@app.get("/api/decks/{deck_id}")
+def get_deck(deck_id: int):
+    deck = db.query_one("SELECT * FROM decks WHERE id = ?", (deck_id,))
+    if not deck:
+        raise HTTPException(404, "No deck with that id.")
+
+    cards = db.query(
+        """SELECT dc.scryfall_id, dc.quantity, dc.is_commander, dc.category,
+                  COALESCE(c.name, dc.name) AS name,
+                  c.mana_cost, c.cmc, c.type_line, c.oracle_text, c.rarity,
+                  c.color_identity, c.image_small, c.image_normal, c.price_usd,
+                  c.power, c.toughness, c.enriched,
+                  (SELECT COALESCE(SUM(quantity),0) FROM collection_items ci
+                   WHERE ci.scryfall_id = dc.scryfall_id) AS owned
+           FROM deck_cards dc
+           LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+           WHERE dc.deck_id = ?
+           ORDER BY dc.is_commander DESC, c.cmc, name""",
+        (deck_id,),
+    )
+
+    for card in cards:
+        card["color_identity"] = db.jload(card["color_identity"], [])
+        # Flag cards this deck shares with another deck.
+        card["also_in"] = db.query(
+            """SELECT d.name, d.id FROM deck_cards dc JOIN decks d ON d.id = dc.deck_id
+               WHERE dc.scryfall_id = ? AND dc.deck_id != ?""",
+            (card["scryfall_id"], deck_id),
+        )
+    deck["cards"] = cards
+    deck["stats"] = _stats(cards)
+    return deck
+
+
+def _stats(cards):
+    curve, types, colors = {}, {}, {"W": 0, "U": 0, "B": 0, "R": 0, "G": 0, "C": 0}
+    total = value = 0
+    lands = 0
+
+    for card in cards:
+        qty = card["quantity"]
+        total += qty
+        type_line = card.get("type_line") or ""
+
+        if "Land" in type_line:
+            lands += qty
+        else:
+            slot = int(card.get("cmc") or 0)
+            slot = min(slot, 7)
+            curve[slot] = curve.get(slot, 0) + qty
+
+        primary = "Other"
+        for candidate in ("Creature", "Instant", "Sorcery", "Artifact",
+                          "Enchantment", "Planeswalker", "Battle", "Land"):
+            if candidate in type_line:
+                primary = candidate
+                break
+        types[primary] = types.get(primary, 0) + qty
+
+        identity = card.get("color_identity") or []
+        if not identity:
+            colors["C"] += qty
+        for ch in identity:
+            if ch in colors:
+                colors[ch] += qty
+
+        try:
+            value += float(card.get("price_usd") or 0) * qty
+        except (TypeError, ValueError):
+            pass
+
+    nonland = [c for c in cards if "Land" not in (c.get("type_line") or "")]
+    weighted = sum((c.get("cmc") or 0) * c["quantity"] for c in nonland)
+    count = sum(c["quantity"] for c in nonland)
+
+    return {
+        "total": total,
+        "lands": lands,
+        "curve": curve,
+        "types": types,
+        "colors": colors,
+        "value": round(value, 2),
+        "avg_cmc": round(weighted / count, 2) if count else 0,
+    }
+
+
+@app.patch("/api/decks/{deck_id}")
+def update_deck(deck_id: int, payload: DeckPatch):
+    fields, params = [], []
+    for key in ("name", "notes", "format"):
+        val = getattr(payload, key)
+        if val is not None:
+            fields.append(f"{key} = ?")
+            params.append(val)
+    if not fields:
+        return {"ok": True}
+    fields.append("updated_at = CURRENT_TIMESTAMP")
+    params.append(deck_id)
+    db.execute(f"UPDATE decks SET {', '.join(fields)} WHERE id = ?", params)
+    return {"ok": True}
+
+
+@app.delete("/api/decks/{deck_id}")
+def delete_deck(deck_id: int):
+    db.execute("DELETE FROM decks WHERE id = ?", (deck_id,))
+    return {"ok": True}
+
+
+@app.post("/api/decks/{deck_id}/copy")
+def copy_deck(deck_id: int):
+    deck = db.query_one("SELECT * FROM decks WHERE id = ?", (deck_id,))
+    if not deck:
+        raise HTTPException(404, "No deck with that id.")
+
+    name = f"{deck['name']} (copy)"
+    n = 2
+    while db.query_one("SELECT 1 FROM decks WHERE name = ?", (name,)):
+        name = f"{deck['name']} (copy {n})"
+        n += 1
+
+    cur = db.execute(
+        "INSERT INTO decks (name, format, notes, source) VALUES (?,?,?,'app')",
+        (name, deck["format"], deck["notes"]),
+    )
+    new_id = cur.lastrowid
+    db.execute(
+        """INSERT INTO deck_cards (deck_id, scryfall_id, name, quantity,
+                                   is_commander, category)
+           SELECT ?, scryfall_id, name, quantity, is_commander, category
+           FROM deck_cards WHERE deck_id = ?""",
+        (new_id, deck_id),
+    )
+    return {"id": new_id, "name": name}
+
+
+@app.post("/api/decks/{deck_id}/cards")
+def add_card(deck_id: int, payload: CardIn):
+    scryfall_id = payload.scryfall_id
+    name = payload.name
+
+    if not scryfall_id and name:
+        owned = db.query_one(
+            """SELECT c.scryfall_id, c.name FROM cards c
+               JOIN collection_items ci ON ci.scryfall_id = c.scryfall_id
+               WHERE c.name = ? COLLATE NOCASE LIMIT 1""",
+            (name,),
+        )
+        if owned:
+            scryfall_id, name = owned["scryfall_id"], owned["name"]
+        else:
+            card = scryfall.search_by_name(name)
+            if not card:
+                raise HTTPException(404, f"Scryfall has no card called \"{name}\".")
+            scryfall_id, name = card["id"], card["name"]
+
+    if not scryfall_id:
+        raise HTTPException(400, "Give either a card name or a Scryfall id.")
+
+    if not name:
+        found = db.query_one("SELECT name FROM cards WHERE scryfall_id = ?",
+                             (scryfall_id,))
+        name = found["name"] if found else "Unknown"
+
+    if payload.is_commander:
+        db.execute("UPDATE deck_cards SET is_commander = 0 WHERE deck_id = ?",
+                   (deck_id,))
+
+    db.execute(
+        """INSERT INTO deck_cards (deck_id, scryfall_id, name, quantity,
+                                   is_commander, category)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(deck_id, scryfall_id) DO UPDATE SET
+             quantity = quantity + excluded.quantity,
+             is_commander = excluded.is_commander""",
+        (deck_id, scryfall_id, name, payload.quantity,
+         int(payload.is_commander), payload.category),
+    )
+    db.execute("UPDATE decks SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+               (deck_id,))
+    return {"ok": True, "scryfall_id": scryfall_id, "name": name}
+
+
+@app.patch("/api/decks/{deck_id}/cards/{scryfall_id}")
+def update_card(deck_id: int, scryfall_id: str, payload: CardIn):
+    if payload.is_commander:
+        db.execute("UPDATE deck_cards SET is_commander = 0 WHERE deck_id = ?",
+                   (deck_id,))
+        db.execute(
+            "UPDATE deck_cards SET is_commander = 1 WHERE deck_id = ? AND scryfall_id = ?",
+            (deck_id, scryfall_id),
+        )
+    if payload.quantity is not None:
+        if payload.quantity <= 0:
+            db.execute(
+                "DELETE FROM deck_cards WHERE deck_id = ? AND scryfall_id = ?",
+                (deck_id, scryfall_id),
+            )
+        else:
+            db.execute(
+                """UPDATE deck_cards SET quantity = ?
+                   WHERE deck_id = ? AND scryfall_id = ?""",
+                (payload.quantity, deck_id, scryfall_id),
+            )
+    db.execute("UPDATE decks SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+               (deck_id,))
+    return {"ok": True}
+
+
+@app.delete("/api/decks/{deck_id}/cards/{scryfall_id}")
+def remove_card(deck_id: int, scryfall_id: str):
+    db.execute("DELETE FROM deck_cards WHERE deck_id = ? AND scryfall_id = ?",
+               (deck_id, scryfall_id))
+    return {"ok": True}
+
+
+class BulkIn(BaseModel):
+    text: str
+    replace: bool = False
+
+
+SECTION_HEADERS = {
+    "deck", "commander", "commanders", "sideboard", "maybeboard",
+    "companion", "about", "tokens", "main", "mainboard",
+}
+
+# "2x Lightning Bolt (M10) 146" -> qty 2, name "Lightning Bolt"
+LINE = re.compile(r"^\s*(?:(\d+)\s*[xX]?\s+)?(.+?)\s*$")
+TRAILING = re.compile(r"\s*(?:\([^)]*\)|\[[^\]]*\])\s*[\w\-\*]*\s*$")
+
+
+def parse_decklist(text: str):
+    """Read a pasted decklist into (quantity, name, is_commander) rows."""
+    entries = []
+    in_commander = False
+
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("//", "#")):
+            continue
+
+        bare = line.rstrip(":").strip().lower()
+        if bare in SECTION_HEADERS:
+            in_commander = bare.startswith("commander")
+            continue
+
+        match = LINE.match(line)
+        if not match:
+            continue
+
+        qty = int(match.group(1) or 1)
+        name = TRAILING.sub("", match.group(2)).strip()
+        # A decklist may write the commander inline as "1 Name *CMDR*"
+        flagged = bool(re.search(r"\*(cmdr|commander)\*", name, re.I))
+        name = re.sub(r"\*[^*]*\*", "", name).strip()
+
+        if name:
+            entries.append((qty, name, in_commander or flagged))
+
+    return entries
+
+
+@app.post("/api/decks/{deck_id}/bulk")
+def bulk_add(deck_id: int, payload: BulkIn):
+    """Add a whole pasted decklist at once."""
+    if not db.query_one("SELECT 1 FROM decks WHERE id = ?", (deck_id,)):
+        raise HTTPException(404, "No deck with that id.")
+
+    entries = parse_decklist(payload.text)
+    if not entries:
+        raise HTTPException(400, "Couldn't find any card lines in that text.")
+
+    if payload.replace:
+        db.execute("DELETE FROM deck_cards WHERE deck_id = ?", (deck_id,))
+
+    added, skipped = [], []
+    for qty, name, is_commander in entries:
+        try:
+            result = add_card(
+                deck_id,
+                CardIn(name=name, quantity=qty, is_commander=is_commander),
+            )
+            added.append(f"{qty}x {result['name']}")
+        except HTTPException as exc:
+            skipped.append(f"{name}: {exc.detail}")
+
+    return {"added": added, "skipped": skipped, "total": len(entries)}
+
+
+@app.get("/api/collection/stats")
+def collection_stats():
+    """Everything worth knowing about the collection as a whole."""
+
+    def scalar(sql, params=()):
+        row = db.query_one(sql, params)
+        return (list(row.values())[0] if row else 0) or 0
+
+    totals = {
+        "printings": scalar("SELECT COUNT(DISTINCT scryfall_id) FROM collection_items"),
+        "copies": scalar("SELECT SUM(quantity) FROM collection_items"),
+        "distinct_names": scalar(
+            """SELECT COUNT(DISTINCT c.name) FROM collection_items ci
+               JOIN cards c ON c.scryfall_id = ci.scryfall_id"""
+        ),
+        "value": round(scalar(
+            """SELECT SUM(CAST(c.price_usd AS REAL) * ci.quantity)
+               FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id"""
+        ), 2),
+        "decks": scalar("SELECT COUNT(*) FROM decks"),
+        "assigned": scalar("SELECT SUM(quantity) FROM deck_cards"),
+        "unenriched": scalar("SELECT COUNT(*) FROM cards WHERE enriched = 0"),
+    }
+    totals["unassigned"] = max(0, totals["copies"] - totals["assigned"])
+
+    # Colour identity across owned copies. A gold card counts once per colour.
+    colors = {c: 0 for c in "WUBRG"}
+    colorless = multicolor = 0
+    rows = db.query(
+        """SELECT c.color_identity, SUM(ci.quantity) AS n
+           FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id
+           WHERE c.enriched = 1 GROUP BY c.color_identity"""
+    )
+    for row in rows:
+        identity = db.jload(row["color_identity"], [])
+        n = row["n"] or 0
+        if not identity:
+            colorless += n
+        else:
+            if len(identity) > 1:
+                multicolor += n
+            for ch in identity:
+                if ch in colors:
+                    colors[ch] += n
+
+    def group(expr, label, limit=None, where="c.enriched = 1"):
+        sql = f"""SELECT {expr} AS k, SUM(ci.quantity) AS n
+                  FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id
+                  WHERE {where} GROUP BY k ORDER BY n DESC"""
+        if limit:
+            sql += f" LIMIT {limit}"
+        return [{"key": r["k"] or "Unknown", "n": r["n"] or 0} for r in db.query(sql)]
+
+    # Primary card type, in the order the type line reads.
+    types = {}
+    for row in db.query(
+        """SELECT c.type_line, SUM(ci.quantity) AS n
+           FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id
+           WHERE c.enriched = 1 GROUP BY c.type_line"""
+    ):
+        line = row["type_line"] or ""
+        primary = next(
+            (t for t in ("Land", "Creature", "Instant", "Sorcery", "Artifact",
+                         "Enchantment", "Planeswalker", "Battle") if t in line),
+            "Other",
+        )
+        types[primary] = types.get(primary, 0) + (row["n"] or 0)
+
+    curve = {}
+    for row in db.query(
+        """SELECT CAST(MIN(c.cmc, 8) AS INTEGER) AS slot, SUM(ci.quantity) AS n
+           FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id
+           WHERE c.enriched = 1 AND c.type_line NOT LIKE '%Land%'
+           GROUP BY slot ORDER BY slot"""
+    ):
+        curve[str(row["slot"])] = row["n"] or 0
+
+    most_valuable = db.query(
+        """SELECT c.name, c.set_code, c.price_usd, SUM(ci.quantity) AS owned,
+                  ROUND(CAST(c.price_usd AS REAL) * SUM(ci.quantity), 2) AS total
+           FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id
+           WHERE c.price_usd IS NOT NULL AND c.type_line NOT LIKE 'Basic Land%'
+           GROUP BY c.scryfall_id ORDER BY total DESC LIMIT 15"""
+    )
+
+    duplicates = db.query(
+        """SELECT c.name, SUM(ci.quantity) AS owned
+           FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id
+           WHERE c.type_line NOT LIKE 'Basic Land%'
+           GROUP BY c.name HAVING owned >= 4 ORDER BY owned DESC, c.name LIMIT 30"""
+    )
+
+    idle_value = round(scalar(
+        """SELECT SUM(CAST(c.price_usd AS REAL) * ci.quantity)
+           FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id
+           WHERE ci.scryfall_id NOT IN (SELECT scryfall_id FROM deck_cards)"""
+    ), 2)
+
+    return {
+        "totals": totals,
+        "colors": colors,
+        "colorless": colorless,
+        "multicolor": multicolor,
+        "types": types,
+        "curve": curve,
+        "rarity": group("c.rarity", "rarity"),
+        "sets": group("c.set_name", "set", limit=15),
+        "finish": group("ci.foil", "finish", where="1=1"),
+        "condition": group("ci.condition", "condition", where="1=1"),
+        "binders": group("ci.binder_name", "binder", where="1=1"),
+        "most_valuable": most_valuable,
+        "duplicates": duplicates,
+        "idle_value": idle_value,
+        "decks": db.query(
+            """SELECT d.name, COALESCE(SUM(dc.quantity), 0) AS n
+               FROM decks d LEFT JOIN deck_cards dc ON dc.deck_id = d.id
+               GROUP BY d.id ORDER BY n DESC"""
+        ),
+    }
+
+
+@app.get("/api/cardsearch")
+def card_search(q: str = "", limit: int = 10, include_scryfall: bool = True):
+    """Name search that returns every printing, so a specific one can be picked."""
+    q = (q or "").strip()
+    if len(q) < 2:
+        return {"results": []}
+
+    rows = db.query(
+        """SELECT c.scryfall_id, c.name, c.set_code, c.set_name, c.collector_number,
+                  c.rarity, c.mana_cost, c.cmc, c.type_line, c.oracle_text,
+                  c.color_identity, c.image_small, c.image_normal, c.price_usd,
+                  c.power, c.toughness,
+                  COALESCE(SUM(ci.quantity), 0) AS owned
+           FROM cards c
+           LEFT JOIN collection_items ci ON ci.scryfall_id = c.scryfall_id
+           WHERE c.name LIKE ? AND c.enriched = 1
+           GROUP BY c.scryfall_id
+           ORDER BY (c.name LIKE ?) DESC, owned DESC, c.name, c.set_code""",
+        (f"%{q}%", f"{q}%"),
+    )
+
+    # Group printings under one entry per card name.
+    grouped: dict[str, dict] = {}
+    for row in rows:
+        row["color_identity"] = db.jload(row["color_identity"], [])
+        entry = grouped.setdefault(
+            row["name"], {"name": row["name"], "owned": 0, "printings": []}
+        )
+        entry["printings"].append(row)
+        entry["owned"] += row["owned"]
+
+    results = list(grouped.values())[:limit]
+
+    # If nothing owned matches, offer Scryfall names so unowned cards are findable.
+    suggestions = []
+    if not results and include_scryfall:
+        try:
+            suggestions = scryfall.autocomplete(q)[:limit]
+        except Exception:  # noqa: BLE001 - offline is fine, just no suggestions
+            suggestions = []
+
+    return {"results": results, "suggestions": suggestions}
+
+
+@app.get("/api/decks/{deck_id}/export", response_class=PlainTextResponse)
+def export_deck(deck_id: int):
+    cards = db.query(
+        """SELECT dc.quantity, COALESCE(c.name, dc.name) AS name, dc.is_commander
+           FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+           WHERE dc.deck_id = ? ORDER BY dc.is_commander DESC, name""",
+        (deck_id,),
+    )
+    lines = []
+    commanders = [c for c in cards if c["is_commander"]]
+    if commanders:
+        lines.append("Commander")
+        lines += [f"{c['quantity']} {c['name']}" for c in commanders]
+        lines.append("")
+        lines.append("Deck")
+    lines += [f"{c['quantity']} {c['name']}" for c in cards if not c["is_commander"]]
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ deck lab
+
+class PromptIn(BaseModel):
+    deck_id: int
+    question: str = ""
+    include_collection: bool = True
+
+
+class ParseIn(BaseModel):
+    deck_id: int
+    text: str
+
+
+class ApplyIn(BaseModel):
+    deck_id: int
+    changes: list[dict]
+
+
+class LocalChatIn(BaseModel):
+    deck_id: int
+    question: str = ""
+    include_collection: bool = True
+
+
+@app.post("/api/lab/prompt")
+def lab_prompt(payload: PromptIn):
+    prompt = lab.build_prompt(
+        payload.deck_id, payload.question, payload.include_collection
+    )
+    if prompt is None:
+        raise HTTPException(404, "No deck with that id.")
+    return {"prompt": prompt, "chars": len(prompt)}
+
+
+@app.post("/api/lab/parse")
+def lab_parse(payload: ParseIn):
+    return {"changes": lab.parse_response(payload.deck_id, payload.text)}
+
+
+@app.post("/api/lab/apply")
+def lab_apply(payload: ApplyIn):
+    applied, skipped = [], []
+    for change in payload.changes:
+        name = change.get("name")
+        if change.get("action") == "remove":
+            row = db.query_one(
+                """SELECT scryfall_id FROM deck_cards
+                   WHERE deck_id = ? AND name = ? COLLATE NOCASE""",
+                (payload.deck_id, name),
+            )
+            if row:
+                db.execute(
+                    "DELETE FROM deck_cards WHERE deck_id = ? AND scryfall_id = ?",
+                    (payload.deck_id, row["scryfall_id"]),
+                )
+                applied.append(f"Removed {name}")
+            else:
+                skipped.append(f"{name} wasn't in the deck")
+        else:
+            try:
+                add_card(payload.deck_id, CardIn(name=name, quantity=1))
+                applied.append(f"Added {name}")
+            except HTTPException as exc:
+                skipped.append(f"{name}: {exc.detail}")
+    return {"applied": applied, "skipped": skipped}
+
+
+@app.post("/api/lab/save")
+def lab_save(payload: dict):
+    db.execute(
+        "INSERT INTO lab_notes (deck_id, title, prompt, response) VALUES (?,?,?,?)",
+        (payload.get("deck_id"), payload.get("title", "Untitled"),
+         payload.get("prompt", ""), payload.get("response", "")),
+    )
+    return {"ok": True}
+
+
+@app.get("/api/lab/notes")
+def lab_notes(deck_id: int | None = None):
+    if deck_id:
+        return db.query(
+            "SELECT * FROM lab_notes WHERE deck_id = ? ORDER BY created_at DESC",
+            (deck_id,),
+        )
+    return db.query("SELECT * FROM lab_notes ORDER BY created_at DESC LIMIT 50")
+
+
+@app.delete("/api/lab/notes/{note_id}")
+def lab_note_delete(note_id: int):
+    db.execute("DELETE FROM lab_notes WHERE id = ?", (note_id,))
+    return {"ok": True}
+
+
+@app.post("/api/lab/local")
+def lab_local(payload: LocalChatIn):
+    endpoint = db.get_setting("local_endpoint")
+    model = db.get_setting("local_model")
+    if not endpoint or not model:
+        raise HTTPException(
+            400, "Set a local model endpoint and name in Settings first."
+        )
+    prompt = lab.build_prompt(
+        payload.deck_id, payload.question, payload.include_collection
+    )
+    try:
+        reply = lab.chat_local(prompt, endpoint, model)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"The local model didn't respond: {exc}") from exc
+    return {"response": reply, "prompt": prompt}
+
+
+# ------------------------------------------------------------------ plumbing
+
+@app.get("/api/enrich/status")
+def enrich_status():
+    pending = len(scryfall.pending_ids())
+    return {**scryfall.progress, "pending": pending}
+
+
+@app.post("/api/enrich/run")
+def enrich_run(force: bool = False):
+    return scryfall.enrich_all(force=force)
+
+
+@app.get("/api/version")
+def version(force: bool = False):
+    return updates.check(force=force)
+
+
+@app.get("/api/settings")
+def get_settings():
+    return {r["key"]: r["value"] for r in db.query("SELECT key, value FROM settings")}
+
+
+@app.post("/api/settings")
+def save_settings(payload: dict):
+    for key, value in payload.items():
+        db.set_setting(key, value)
+    return {"ok": True}
+
+
+@app.post("/api/reset")
+def reset_all():
+    """Empty every table but keep the file and schema in place."""
+    for table in ("deck_cards", "decks", "collection_items", "cards",
+                  "lab_notes", "import_log"):
+        db.execute(f"DELETE FROM {table}")
+    db.execute("DELETE FROM sqlite_sequence")
+    return {"ok": True}
+
+
+@app.get("/api/stats")
+def overall_stats():
+    totals = db.query_one(
+        """SELECT COUNT(DISTINCT scryfall_id) AS printings,
+                  SUM(quantity) AS copies FROM collection_items"""
+    )
+    value = db.query_one(
+        """SELECT SUM(CAST(c.price_usd AS REAL) * ci.quantity) AS v
+           FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id"""
+    )
+    return {
+        "printings": totals["printings"] or 0,
+        "copies": totals["copies"] or 0,
+        "decks": db.query_one("SELECT COUNT(*) AS n FROM decks")["n"],
+        "value": round(value["v"] or 0, 2),
+        "assigned": db.query_one(
+            "SELECT COALESCE(SUM(quantity),0) AS n FROM deck_cards"
+        )["n"],
+        "last_import": db.query_one(
+            "SELECT * FROM import_log ORDER BY created_at DESC LIMIT 1"
+        ),
+    }
+
+
+app.mount("/static", StaticFiles(directory=paths.static_dir()), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(paths.static_dir() / "index.html")

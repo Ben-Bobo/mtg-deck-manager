@@ -1,0 +1,1025 @@
+/* Deck Manager — client logic. Plain JS, no build step. */
+
+const state = {
+  view: 'decks',
+  decks: [],
+  deck: null,
+  collOffset: 0,
+  collColors: new Set(),
+  labChanges: [],
+  comboOpts: [],
+  comboCursor: -1,
+  comboPick: null,
+  comboTimer: null,
+  version: null,
+};
+
+const COLORS = ['W', 'U', 'B', 'R', 'G', 'C'];
+const MANA_HEX = {
+  W: '#f0e3c2', U: '#6fa3dc', B: '#a293ab',
+  R: '#d76f57', G: '#63a377', C: '#8b9199',
+};
+
+// ------------------------------------------------------------------ helpers
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: opts.body instanceof FormData ? {} : { 'Content-Type': 'application/json' },
+    ...opts,
+  });
+  if (!res.ok) {
+    let detail = `Request failed (${res.status})`;
+    try { detail = (await res.json()).detail || detail; } catch (_) { /* keep default */ }
+    throw new Error(detail);
+  }
+  const type = res.headers.get('content-type') || '';
+  return type.includes('json') ? res.json() : res.text();
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function toast(msg, bad = false) {
+  const host = document.getElementById('toastHost');
+  const el = document.createElement('div');
+  el.className = 'toast' + (bad ? ' bad' : '');
+  el.textContent = msg;
+  host.appendChild(el);
+  setTimeout(() => el.remove(), 4200);
+}
+
+function pips(identity) {
+  const list = (identity && identity.length) ? identity : ['C'];
+  return `<span class="pips">${list.map((c) => `<i class="pip pip-${c}"></i>`).join('')}</span>`;
+}
+
+function spineStyle(identity) {
+  const list = (identity && identity.length) ? identity : ['C'];
+  if (list.length === 1) return `background:${MANA_HEX[list[0]]}`;
+  const stops = list.map((c, i) => {
+    const a = Math.round((i / list.length) * 100);
+    const b = Math.round(((i + 1) / list.length) * 100);
+    return `${MANA_HEX[c]} ${a}%, ${MANA_HEX[c]} ${b}%`;
+  }).join(', ');
+  return `background:linear-gradient(180deg, ${stops})`;
+}
+
+function debounce(fn, ms) {
+  let t;
+  return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
+}
+
+// --------------------------------------------------------------------- ui
+
+const ui = {
+
+  go(view) {
+    state.view = view;
+    document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
+    document.getElementById(`view-${view}`).classList.remove('hidden');
+    document.querySelectorAll('#nav button').forEach((b) =>
+      b.classList.toggle('on', b.dataset.view === view));
+
+    if (view === 'decks') this.loadDecks();
+    if (view === 'collection') this.loadCollection(true);
+    if (view === 'stats') this.loadStats();
+    if (view === 'lab') this.loadLab();
+    if (view === 'import') this.pollEnrich();
+    if (view === 'settings') this.loadSettings();
+    this.loadFootStats();
+  },
+
+  // ------------------------------------------------------------ overview
+
+  async loadFootStats() {
+    try {
+      const s = await api('/api/stats');
+      document.getElementById('footStats').innerHTML = `
+        <div><b>${(s.copies || 0).toLocaleString()}</b> cards owned</div>
+        <div><b>${(s.printings || 0).toLocaleString()}</b> unique printings</div>
+        <div><b>${s.decks}</b> decks · <b>${s.assigned}</b> committed</div>
+        <div><b>$${(s.value || 0).toLocaleString()}</b> est. value</div>`;
+    } catch (_) { /* sidebar stats are optional */ }
+  },
+
+  // --------------------------------------------------------------- decks
+
+  async loadDecks() {
+    state.decks = await api('/api/decks');
+    const host = document.getElementById('deckGrid');
+
+    if (!state.decks.length) {
+      host.innerHTML = `<div class="empty" style="grid-column:1/-1">
+        <h3>No decks yet</h3>
+        <p>Import a ManaBox CSV to pull in your deck binders, or build one from scratch.</p>
+        <button class="btn primary mt" onclick="ui.go('import')">Go to import</button>
+      </div>`;
+      return;
+    }
+
+    host.innerHTML = state.decks.map((d) => {
+      const ci = d.color_identity && d.color_identity.length ? d.color_identity : ['C'];
+      const bar = ci.map((c) => `<i style="background:${MANA_HEX[c]}"></i>`).join('');
+      const size = d.card_count;
+      const flag = d.format === 'commander' && size !== 100
+        ? `<span style="color:var(--warn)">${size}</span>` : size;
+      return `<div class="deck-tile" onclick="ui.openDeck(${d.id})">
+        <div class="bar">${bar}</div>
+        <h3>${esc(d.name)}</h3>
+        <div class="cmdr">${d.commander ? esc(d.commander) : '<span class="faint">No commander set</span>'}</div>
+        <div class="meta">
+          <span>${flag} cards</span>
+          <span>${d.source === 'manabox' ? 'from CSV' : 'built here'}</span>
+        </div>
+      </div>`;
+    }).join('');
+  },
+
+  async openDeck(id) {
+    state.deck = await api(`/api/decks/${id}`);
+    const d = state.deck;
+
+    document.getElementById('deckName').textContent = d.name;
+    document.getElementById('deckNotes').value = d.notes || '';
+
+    const s = d.stats;
+    document.getElementById('deckSub').innerHTML =
+      `${s.total} cards · ${s.lands} lands · avg mana value ${s.avg_cmc} · $${s.value.toLocaleString()}`;
+
+    this.renderDeckCards();
+    this.renderCurve(s);
+    this.renderBreakdown(s);
+
+    document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
+    document.getElementById('view-deck').classList.remove('hidden');
+    state.view = 'deck';
+  },
+
+  renderDeckCards() {
+    const groups = {
+      Commander: [], Creature: [], Instant: [], Sorcery: [], Artifact: [],
+      Enchantment: [], Planeswalker: [], Battle: [], Land: [], Other: [],
+    };
+
+    for (const c of state.deck.cards) {
+      if (c.is_commander) { groups.Commander.push(c); continue; }
+      const t = c.type_line || '';
+      const key = Object.keys(groups).find((k) => k !== 'Commander' && k !== 'Other' && t.includes(k));
+      groups[key || 'Other'].push(c);
+    }
+
+    let html = '';
+    for (const [label, cards] of Object.entries(groups)) {
+      if (!cards.length) continue;
+      const n = cards.reduce((a, c) => a + c.quantity, 0);
+      html += `<div class="section-head"><h4>${label}</h4><span class="n">${n}</span></div>
+        <div class="card-list">${cards.map((c) => this.cardRow(c)).join('')}</div>`;
+    }
+    document.getElementById('deckCards').innerHTML = html
+      || `<div class="empty"><h3>Empty deck</h3><p>Add cards with the box above.</p></div>`;
+  },
+
+  cardRow(c) {
+    // Warn when a card is committed to more decks than you physically own.
+    const elsewhere = (c.also_in || []).map((d) =>
+      `<span class="chip conflict">also in ${esc(d.name)}</span>`).join('');
+    const shortfall = c.owned < c.quantity
+      ? `<span class="chip conflict">own ${c.owned}</span>` : '';
+    const cmdr = c.is_commander ? '<span class="chip cmdr">commander</span>' : '';
+
+    return `<div class="card-row ${c.is_commander ? 'is-commander' : ''}"
+                 onclick="ui.showCard('${c.scryfall_id}')">
+      <i class="spine" style="${spineStyle(c.color_identity)}"></i>
+      <span class="qty">${c.quantity}×</span>
+      <span class="name">${esc(c.name)}</span>
+      <span class="type">${esc(c.type_line || '—')}</span>
+      <span class="chips">${cmdr}${shortfall}${elsewhere}</span>
+      <span class="cost mono">${esc(c.mana_cost || '')}</span>
+      <span class="actions" onclick="event.stopPropagation()">
+        <button title="Make commander" onclick="ui.setCommander('${c.scryfall_id}')">★</button>
+        <button title="Add a copy" onclick="ui.bump('${c.scryfall_id}', 1)">+</button>
+        <button class="rm" title="Remove" onclick="ui.bump('${c.scryfall_id}', -1)">−</button>
+      </span>
+    </div>`;
+  },
+
+  renderCurve(s) {
+    const max = Math.max(1, ...Object.values(s.curve));
+    let html = '';
+    for (let i = 0; i <= 7; i++) {
+      const n = s.curve[i] || 0;
+      const blocks = Math.round((n / max) * 16);
+      html += `<div class="col" title="${n} card(s) at mana value ${i}${i === 7 ? '+' : ''}">
+        <div class="blocks">${'<i></i>'.repeat(blocks)}</div>
+        <div class="lbl">${i === 7 ? '7+' : i}</div>
+      </div>`;
+    }
+    document.getElementById('curve').innerHTML = html;
+  },
+
+  renderBreakdown(s) {
+    const total = Object.values(s.colors).reduce((a, b) => a + b, 0) || 1;
+    document.getElementById('colorBar').innerHTML = COLORS
+      .filter((c) => s.colors[c])
+      .map((c) => `<i style="background:${MANA_HEX[c]};width:${(s.colors[c] / total) * 100}%"
+                      title="${c}: ${s.colors[c]}"></i>`)
+      .join('');
+
+    const rows = Object.entries(s.types)
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, v]) => `<div class="r"><span>${k}</span><span>${v}</span></div>`);
+    rows.push(`<div class="r"><span>Average mana value</span><span>${s.avg_cmc}</span></div>`);
+    document.getElementById('breakdown').innerHTML = rows.join('');
+  },
+
+  // ------------------------------------------- card search with preview
+
+  async searchCards() {
+    const input = document.getElementById('addCardInput');
+    const menu = document.getElementById('comboMenu');
+    const q = input.value.trim();
+
+    state.comboPick = null;
+    if (q.length < 2) { menu.classList.add('hidden'); return; }
+
+    clearTimeout(state.comboTimer);
+    state.comboTimer = setTimeout(async () => {
+      let data;
+      try { data = await api(`/api/cardsearch?q=${encodeURIComponent(q)}`); }
+      catch (_) { return; }
+
+      state.comboOpts = [];
+      let html = '';
+
+      for (const card of data.results) {
+        html += `<div class="combo-group">${esc(card.name)}
+                   ${card.owned ? `· you own ${card.owned}` : '· not owned'}</div>`;
+        for (const p of card.printings) {
+          const i = state.comboOpts.length;
+          state.comboOpts.push(p);
+          html += `<div class="combo-opt" data-i="${i}"
+                        onmouseenter="ui.comboHover(${i})" onclick="ui.comboChoose(${i})">
+            ${p.image_small ? `<img src="${p.image_small}" alt="">` : ''}
+            <span class="nm">${esc(p.type_line || '')}</span>
+            <span class="set">${esc(p.set_code || '')} ${esc(p.collector_number || '')}</span>
+            ${p.owned ? `<span class="own">${p.owned}×</span>` : ''}
+            ${p.owned > 1 ? `<button class="all" title="Add every copy you own"
+              onclick="event.stopPropagation(); ui.comboChoose(${i}, ${p.owned})">all ${p.owned}</button>` : ''}
+          </div>`;
+        }
+      }
+
+      // Names Scryfall knows but the collection doesn't have yet.
+      if (data.suggestions && data.suggestions.length) {
+        html += '<div class="combo-group">Not in your collection</div>';
+        for (const name of data.suggestions) {
+          const i = state.comboOpts.length;
+          state.comboOpts.push({ name, unowned: true });
+          html += `<div class="combo-opt" data-i="${i}"
+                        onmouseenter="ui.comboHover(${i})" onclick="ui.comboChoose(${i})">
+            <span class="nm">${esc(name)}</span>
+            <span class="set">Scryfall</span></div>`;
+        }
+      }
+
+      menu.innerHTML = html || '<div class="combo-opt"><span class="nm faint">No matches</span></div>';
+      menu.classList.remove('hidden');
+      state.comboCursor = -1;
+    }, 180);
+  },
+
+  comboHover(i) {
+    state.comboCursor = i;
+    document.querySelectorAll('.combo-opt').forEach((el) =>
+      el.classList.toggle('cursor', +el.dataset.i === i));
+
+    // Show the full card art beside the menu.
+    const opt = state.comboOpts[i];
+    let preview = document.getElementById('comboPreview');
+    if (!opt || !opt.image_normal) { if (preview) preview.remove(); return; }
+    if (!preview) {
+      preview = document.createElement('div');
+      preview.id = 'comboPreview';
+      preview.className = 'combo-preview';
+      document.getElementById('comboMenu').appendChild(preview);
+    }
+    preview.innerHTML = `<img src="${opt.image_normal}" alt="">`;
+    preview.style.top = `${Math.max(0, document.querySelector(`.combo-opt[data-i="${i}"]`).offsetTop - 20)}px`;
+  },
+
+  comboChoose(i, qty) {
+    const opt = state.comboOpts[i];
+    if (!opt) return;
+    state.comboPick = opt;
+    document.getElementById('addCardInput').value = opt.name;
+    this.closeCombo();
+    this.addCard(qty);
+  },
+
+  comboKey(e) {
+    const menu = document.getElementById('comboMenu');
+    const open = !menu.classList.contains('hidden');
+
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (open && state.comboCursor >= 0) this.comboChoose(state.comboCursor);
+      else this.addCard();
+      return;
+    }
+    if (e.key === 'Escape') { this.closeCombo(); return; }
+    if (!open || !state.comboOpts.length) return;
+
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const step = e.key === 'ArrowDown' ? 1 : -1;
+      const n = state.comboOpts.length;
+      this.comboHover((state.comboCursor + step + n) % n);
+      const el = document.querySelector(`.combo-opt[data-i="${state.comboCursor}"]`);
+      if (el) el.scrollIntoView({ block: 'nearest' });
+    }
+  },
+
+  closeCombo() {
+    document.getElementById('comboMenu').classList.add('hidden');
+    state.comboCursor = -1;
+  },
+
+  async addCard(qtyOverride) {
+    const input = document.getElementById('addCardInput');
+    const qtyBox = document.getElementById('addQty');
+    const pick = state.comboPick;
+    const name = input.value.trim();
+    if (!name && !pick) return;
+
+    const quantity = Math.max(1, qtyOverride || parseInt(qtyBox.value, 10) || 1);
+
+    // A picked printing adds that exact version; typed text falls back to name.
+    const body = pick && pick.scryfall_id
+      ? { scryfall_id: pick.scryfall_id, name: pick.name, quantity }
+      : { name: (pick && pick.name) || name, quantity };
+
+    try {
+      const r = await api(`/api/decks/${state.deck.id}/cards`, {
+        method: 'POST', body: JSON.stringify(body),
+      });
+      input.value = '';
+      state.comboPick = null;
+      this.closeCombo();
+      toast(`Added ${quantity}x ${r.name}`);
+      await this.openDeck(state.deck.id);
+      // Stay in the box so several cards can be entered in a row.
+      const back = document.getElementById('addCardInput');
+      if (back) back.focus();
+    } catch (e) { toast(e.message, true); }
+  },
+
+  // --------------------------------------------------------------- stats
+
+  async loadStats() {
+    const host = document.getElementById('statsBody');
+    host.innerHTML = '<div class="faint small">Crunching…</div>';
+
+    let s;
+    try { s = await api('/api/collection/stats'); }
+    catch (e) { host.innerHTML = `<div class="empty"><h3>${esc(e.message)}</h3></div>`; return; }
+
+    const t = s.totals;
+    const bars = (rows, max) => rows.map((r) => `
+      <div class="bar-row">
+        <span class="lbl">${esc(r.key ?? r.name)}</span>
+        <span class="track"><i style="width:${max ? (r.n / max) * 100 : 0}%"></i></span>
+        <span class="val">${r.n.toLocaleString()}</span>
+      </div>`).join('');
+
+    const colorRows = Object.entries(s.colors)
+      .map(([k, n]) => ({ key: k, n }))
+      .concat([{ key: 'Colorless', n: s.colorless }]);
+    const colorMax = Math.max(1, ...colorRows.map((r) => r.n));
+
+    const typeRows = Object.entries(s.types)
+      .map(([k, n]) => ({ key: k, n })).sort((a, b) => b.n - a.n);
+    const curveMax = Math.max(1, ...Object.values(s.curve));
+
+    host.innerHTML = `
+      <div class="grid stat-row mb">
+        <div class="stat"><div class="k">Total cards</div><div class="v">${t.copies.toLocaleString()}</div></div>
+        <div class="stat"><div class="k">Unique printings</div><div class="v">${t.printings.toLocaleString()}</div></div>
+        <div class="stat"><div class="k">Distinct names</div><div class="v">${t.distinct_names.toLocaleString()}</div></div>
+        <div class="stat"><div class="k">Est. value</div><div class="v">$${t.value.toLocaleString()}</div></div>
+      </div>
+
+      <div class="grid stat-row mb">
+        <div class="stat"><div class="k">In decks</div><div class="v">${t.assigned.toLocaleString()}</div></div>
+        <div class="stat"><div class="k">Unassigned</div><div class="v">${t.unassigned.toLocaleString()}</div></div>
+        <div class="stat"><div class="k">Idle value</div><div class="v">$${s.idle_value.toLocaleString()}</div></div>
+        <div class="stat"><div class="k">Decks</div><div class="v">${t.decks}</div></div>
+      </div>
+
+      ${t.unenriched ? `<div class="panel mb"><span class="small">
+        ${t.unenriched} card(s) still need a Scryfall lookup — some numbers below will
+        be low until that finishes.
+        <button class="btn small" onclick="ui.enrich(false)">Look up now</button></span></div>` : ''}
+
+      <div class="stats-grid">
+        <div class="panel">
+          <div class="eyebrow">Color identity</div>
+          <div class="color-bar mb">${colorRows.filter((r) => r.n).map((r) =>
+            `<i style="background:${MANA_HEX[r.key] || MANA_HEX.C};
+                       width:${(r.n / colorRows.reduce((a, b) => a + b.n, 0)) * 100}%"></i>`).join('')}</div>
+          ${bars(colorRows, colorMax)}
+          <div class="bar-row" style="margin-top:6px;border-top:1px solid var(--line-soft);padding-top:6px">
+            <span class="lbl">Multicolor</span><span class="track"></span>
+            <span class="val">${s.multicolor.toLocaleString()}</span></div>
+        </div>
+
+        <div class="panel">
+          <div class="eyebrow">Card types</div>
+          ${bars(typeRows, Math.max(1, ...typeRows.map((r) => r.n)))}
+        </div>
+
+        <div class="panel">
+          <div class="eyebrow">Mana curve (non-land)</div>
+          <div class="curve">${Array.from({ length: 9 }, (_, i) => {
+            const n = s.curve[String(i)] || 0;
+            return `<div class="col" title="${n} at mana value ${i}${i === 8 ? '+' : ''}">
+              <div class="blocks">${'<i></i>'.repeat(Math.round((n / curveMax) * 16))}</div>
+              <div class="lbl">${i === 8 ? '8+' : i}</div></div>`;
+          }).join('')}</div>
+        </div>
+
+        <div class="panel">
+          <div class="eyebrow">Rarity</div>
+          ${bars(s.rarity, Math.max(1, ...s.rarity.map((r) => r.n)))}
+        </div>
+
+        <div class="panel">
+          <div class="eyebrow">Top sets</div>
+          ${bars(s.sets, Math.max(1, ...s.sets.map((r) => r.n)))}
+        </div>
+
+        <div class="panel">
+          <div class="eyebrow">Finish &amp; condition</div>
+          ${bars(s.finish, Math.max(1, ...s.finish.map((r) => r.n)))}
+          <div style="height:8px"></div>
+          ${bars(s.condition, Math.max(1, ...s.condition.map((r) => r.n)))}
+        </div>
+
+        <div class="panel">
+          <div class="eyebrow">Most valuable</div>
+          ${s.most_valuable.map((c, i) => `<div class="rank-row">
+            <span class="n">${i + 1}</span>
+            <span class="nm">${esc(c.name)} <span class="faint">${esc(c.set_code || '')}</span></span>
+            <span class="amt">$${(c.total || 0).toFixed(2)}</span></div>`).join('')
+            || '<div class="faint small">No prices cached yet.</div>'}
+        </div>
+
+        <div class="panel">
+          <div class="eyebrow">Deepest duplicates</div>
+          ${s.duplicates.map((c, i) => `<div class="rank-row">
+            <span class="n">${i + 1}</span>
+            <span class="nm">${esc(c.name)}</span>
+            <span class="amt">${c.owned}×</span></div>`).join('')
+            || '<div class="faint small">Nothing with four or more copies.</div>'}
+        </div>
+
+        <div class="panel">
+          <div class="eyebrow">Cards per deck</div>
+          ${bars(s.decks.map((d) => ({ key: d.name, n: d.n })),
+                 Math.max(1, ...s.decks.map((d) => d.n)))}
+        </div>
+
+        <div class="panel">
+          <div class="eyebrow">Binders</div>
+          ${bars(s.binders, Math.max(1, ...s.binders.map((r) => r.n)))}
+        </div>
+      </div>`;
+  },
+
+  async bump(scryfallId, delta) {
+    const card = state.deck.cards.find((c) => c.scryfall_id === scryfallId);
+    const qty = card.quantity + delta;
+    await api(`/api/decks/${state.deck.id}/cards/${scryfallId}`, {
+      method: 'PATCH', body: JSON.stringify({ quantity: qty }),
+    });
+    this.openDeck(state.deck.id);
+  },
+
+  async setCommander(scryfallId) {
+    await api(`/api/decks/${state.deck.id}/cards/${scryfallId}`, {
+      method: 'PATCH', body: JSON.stringify({ is_commander: true, quantity: 1 }),
+    });
+    toast('Commander set');
+    this.openDeck(state.deck.id);
+  },
+
+  async saveNotes() {
+    const notes = document.getElementById('deckNotes').value;
+    if (notes === (state.deck.notes || '')) return;
+    await api(`/api/decks/${state.deck.id}`, {
+      method: 'PATCH', body: JSON.stringify({ notes }),
+    });
+    state.deck.notes = notes;
+    toast('Notes saved');
+  },
+
+  async newDeck() {
+    const name = prompt('Name this deck');
+    if (!name) return;
+    try {
+      const r = await api('/api/decks', { method: 'POST', body: JSON.stringify({ name }) });
+      await this.openDeck(r.id);
+      this.pasteList();
+    } catch (e) { toast(e.message, true); }
+  },
+
+  pasteList() {
+    this.modal(`
+      <h3>Paste a decklist</h3>
+      <p class="small muted mb">One card per line, like <span class="mono">1 Sol Ring</span>.
+         Set codes and <span class="mono">Commander</span> / <span class="mono">Deck</span>
+         headers are understood. Anything you own is matched against your collection;
+         the rest is looked up on Scryfall.</p>
+      <textarea id="bulkText" rows="14" placeholder="Commander
+1 Ozai, the Phoenix King
+
+Deck
+1 Goblin Bombardment
+1 Vengeful Bloodwitch
+10 Mountain"></textarea>
+      <label class="row small faint mt">
+        <input type="checkbox" id="bulkReplace" style="width:auto">
+        Replace everything currently in this deck
+      </label>
+      <div class="row mt">
+        <button class="btn primary" onclick="ui.runBulk()">Add cards</button>
+      </div>
+      <div id="bulkResult" class="mt"></div>`);
+    setTimeout(() => document.getElementById('bulkText').focus(), 50);
+  },
+
+  async runBulk() {
+    const text = document.getElementById('bulkText').value;
+    if (!text.trim()) return toast('Paste a list first', true);
+
+    const replace = document.getElementById('bulkReplace').checked;
+    const host = document.getElementById('bulkResult');
+    host.innerHTML = '<span class="faint small">Adding cards…</span>';
+
+    try {
+      const r = await api(`/api/decks/${state.deck.id}/bulk`, {
+        method: 'POST', body: JSON.stringify({ text, replace }),
+      });
+      host.innerHTML = `
+        <div class="change-row add"><span class="op">+</span>
+          <span class="nm">${r.added.length} of ${r.total} lines added</span></div>
+        ${r.skipped.length ? `<div class="section-head"><h4>Skipped</h4>
+          <span class="n">${r.skipped.length}</span></div>
+          ${r.skipped.map((s) => `<div class="change-row">
+            <span class="nm small">${esc(s)}</span></div>`).join('')}` : ''}`;
+      toast(`Added ${r.added.length} of ${r.total} lines`);
+      const id = state.deck.id;
+      await this.openDeck(id);
+      // openDeck swaps the view, so bring the results back into focus.
+      if (r.skipped.length) this.modal(host.innerHTML
+        + '<p class="small muted mt">Everything else was added to the deck.</p>');
+    } catch (e) {
+      host.innerHTML = `<div class="change-row remove"><span class="op">!</span>
+        <span class="nm small">${esc(e.message)}</span></div>`;
+    }
+  },
+
+  async renameDeck() {
+    const name = prompt('New name', state.deck.name);
+    if (!name) return;
+    await api(`/api/decks/${state.deck.id}`, {
+      method: 'PATCH', body: JSON.stringify({ name }),
+    });
+    this.openDeck(state.deck.id);
+  },
+
+  async copyDeck() {
+    const r = await api(`/api/decks/${state.deck.id}/copy`, { method: 'POST' });
+    toast(`Created "${r.name}"`);
+    this.openDeck(r.id);
+  },
+
+  async deleteDeck() {
+    if (!confirm(`Delete "${state.deck.name}"? This can't be undone.`)) return;
+    await api(`/api/decks/${state.deck.id}`, { method: 'DELETE' });
+    toast('Deck deleted');
+    this.go('decks');
+  },
+
+  async exportDeck() {
+    const text = await api(`/api/decks/${state.deck.id}/export`);
+    const blob = new Blob([text], { type: 'text/plain' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${state.deck.name.replace(/[^\w\s-]/g, '')}.txt`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  },
+
+  labFromDeck() {
+    this.go('lab');
+    setTimeout(() => { document.getElementById('labDeck').value = state.deck.id; }, 120);
+  },
+
+  // ---------------------------------------------------------- collection
+
+  async loadCollection(reset) {
+    if (reset) state.collOffset = 0;
+
+    const params = new URLSearchParams({
+      q: document.getElementById('collSearch').value,
+      type_filter: document.getElementById('collType').value,
+      deck: document.getElementById('collDeck').value,
+      sort: document.getElementById('collSort').value,
+      unassigned: document.getElementById('collUnassigned').checked,
+      color: [...state.collColors].join(''),
+      limit: 200,
+      offset: state.collOffset,
+    });
+
+    const data = await api(`/api/collection?${params}`);
+    const host = document.getElementById('collList');
+
+    if (!data.cards.length && reset) {
+      host.innerHTML = `<div class="empty"><h3>Nothing matches</h3>
+        <p>Try clearing the filters, or import a CSV if you haven't yet.</p></div>`;
+      document.getElementById('collMore').classList.add('hidden');
+      return;
+    }
+
+    const rows = data.cards.map((c) => {
+      const chips = c.decks.map((d) =>
+        `<span class="chip">${esc(d.name)}</span>`).join('')
+        || '<span class="chip free">unassigned</span>';
+      const over = c.assigned > c.owned
+        ? `<span class="chip conflict">${c.assigned}/${c.owned} committed</span>` : '';
+      return `<div class="card-row" onclick="ui.showCard('${c.scryfall_id}')">
+        <i class="spine" style="${spineStyle(c.color_identity)}"></i>
+        <span class="qty">${c.owned}×</span>
+        <span class="name">${esc(c.name)}</span>
+        <span class="type">${esc(c.type_line || (c.enriched ? '—' : 'looking up…'))}</span>
+        <span class="chips">${over}${chips}</span>
+        <span class="cost mono">${esc(c.mana_cost || '')}</span>
+      </div>`;
+    }).join('');
+
+    host.innerHTML = reset ? `<div class="card-list">${rows}</div>`
+      : host.innerHTML.replace('</div>', rows + '</div>');
+
+    document.getElementById('collSub').textContent =
+      `${data.totals.printings || 0} unique printings · ${data.totals.copies || 0} total copies`;
+    document.getElementById('collMore').classList.toggle('hidden', data.cards.length < 200);
+  },
+
+  loadMore() {
+    state.collOffset += 200;
+    this.loadCollection(false);
+  },
+
+  async showCard(scryfallId) {
+    const c = await api(`/api/card/${scryfallId}`);
+    const decks = c.decks.length
+      ? c.decks.map((d) => `<span class="chip">${esc(d.name)}${d.is_commander ? ' ★' : ''}</span>`).join(' ')
+      : '<span class="faint small">Not in any deck</span>';
+    const copies = c.copies.map((p) =>
+      `<div class="r small"><span>${esc(p.binder_name || 'Collection')} · ${esc(p.foil)}</span>
+       <span class="mono">${p.quantity}</span></div>`).join('');
+
+    this.modal(`
+      <div class="card-detail">
+        <div>${c.image_normal
+          ? `<img src="${c.image_normal}" alt="${esc(c.name)}">`
+          : '<div class="empty small">No image cached</div>'}</div>
+        <div>
+          <h3>${esc(c.name)}</h3>
+          <div class="faint small mb">${esc(c.type_line || '')} · ${esc(c.set_code || '')} ·
+            ${esc(c.rarity || '')} ${c.price_usd ? `· $${c.price_usd}` : ''}</div>
+          <div>${pips(c.color_identity)} <span class="mono small">${esc(c.mana_cost || '')}</span></div>
+          ${c.oracle_text ? `<div class="oracle">${esc(c.oracle_text)}</div>` : ''}
+          <div class="eyebrow mt">In decks</div>
+          <div class="chips">${decks}</div>
+          <div class="eyebrow mt">Copies</div>
+          <div class="breakdown">${copies || '<span class="faint small">None</span>'}</div>
+          ${c.scryfall_uri ? `<a class="btn small mt" style="display:inline-block;text-decoration:none"
+            href="${c.scryfall_uri}" target="_blank" rel="noopener">View on Scryfall</a>` : ''}
+        </div>
+      </div>`);
+  },
+
+  // ------------------------------------------------------------- deck lab
+
+  async loadLab() {
+    const decks = await api('/api/decks');
+    const sel = document.getElementById('labDeck');
+    const current = sel.value;
+    sel.innerHTML = decks.map((d) =>
+      `<option value="${d.id}">${esc(d.name)} — ${d.card_count} cards</option>`).join('');
+    if (current) sel.value = current;
+    this.labDeckChanged();
+
+    const settings = await api('/api/settings');
+    document.getElementById('labLocalBtn').disabled = !settings.local_endpoint;
+  },
+
+  async labDeckChanged() {
+    const deckId = document.getElementById('labDeck').value;
+    if (!deckId) return;
+    const notes = await api(`/api/lab/notes?deck_id=${deckId}`);
+    document.getElementById('labNotes').innerHTML = notes.length
+      ? `<div class="section-head"><h4>Saved sessions</h4><span class="n">${notes.length}</span></div>
+         ${notes.map((n) => `<div class="change-row">
+           <span class="nm">${esc(n.title)} <span class="faint small">${esc(n.created_at)}</span></span>
+           <button class="btn small" onclick="ui.loadNote(${n.id})">Open</button>
+           <button class="btn small danger" onclick="ui.deleteNote(${n.id})">Delete</button>
+         </div>`).join('')}`
+      : '';
+  },
+
+  async buildPrompt() {
+    const deckId = +document.getElementById('labDeck').value;
+    if (!deckId) return toast('Pick a deck first', true);
+    const r = await api('/api/lab/prompt', {
+      method: 'POST',
+      body: JSON.stringify({
+        deck_id: deckId,
+        question: document.getElementById('labQuestion').value,
+        include_collection: document.getElementById('labIncludeColl').checked,
+      }),
+    });
+    document.getElementById('labPrompt').value = r.prompt;
+    document.getElementById('promptSize').textContent =
+      `${r.chars.toLocaleString()} characters`;
+  },
+
+  async copyPrompt() {
+    const text = document.getElementById('labPrompt').value;
+    if (!text) { await this.buildPrompt(); }
+    try {
+      await navigator.clipboard.writeText(document.getElementById('labPrompt').value);
+      toast('Prompt copied — paste it into Claude');
+    } catch (_) {
+      document.getElementById('labPrompt').select();
+      toast('Press Ctrl+C to copy');
+    }
+  },
+
+  async labLocal() {
+    const deckId = +document.getElementById('labDeck').value;
+    toast('Asking the local model…');
+    try {
+      const r = await api('/api/lab/local', {
+        method: 'POST',
+        body: JSON.stringify({
+          deck_id: deckId,
+          question: document.getElementById('labQuestion').value,
+          include_collection: document.getElementById('labIncludeColl').checked,
+        }),
+      });
+      document.getElementById('labResponse').value = r.response;
+      document.getElementById('labPrompt').value = r.prompt;
+      this.parseResponse();
+    } catch (e) { toast(e.message, true); }
+  },
+
+  async parseResponse() {
+    const deckId = +document.getElementById('labDeck').value;
+    const text = document.getElementById('labResponse').value;
+    if (!text.trim()) return toast('Paste a reply first', true);
+
+    const r = await api('/api/lab/parse', {
+      method: 'POST', body: JSON.stringify({ deck_id: deckId, text }),
+    });
+    state.labChanges = r.changes;
+    const host = document.getElementById('labChanges');
+
+    if (!r.changes.length) {
+      host.innerHTML = `<div class="empty small">
+        <p>No swaps found. Ask Claude to list changes in a <code>swaps</code> block.</p></div>`;
+      return;
+    }
+
+    host.innerHTML = `
+      <div class="section-head"><h4>Suggested changes</h4><span class="n">${r.changes.length}</span></div>
+      ${r.changes.map((c, i) => `<div class="change-row ${c.action}">
+        <input type="checkbox" checked data-i="${i}" style="width:auto" class="chg">
+        <span class="op">${c.action === 'add' ? '+' : '−'}</span>
+        <span class="nm">${esc(c.name)}</span>
+        ${c.warning ? `<span class="warn">${esc(c.warning)}</span>` : ''}
+      </div>`).join('')}
+      <button class="btn primary mt" onclick="ui.applyChanges()">Apply selected</button>`;
+  },
+
+  async applyChanges() {
+    const picked = [...document.querySelectorAll('.chg:checked')]
+      .map((el) => state.labChanges[+el.dataset.i]);
+    if (!picked.length) return toast('Nothing selected', true);
+
+    const deckId = +document.getElementById('labDeck').value;
+    const r = await api('/api/lab/apply', {
+      method: 'POST', body: JSON.stringify({ deck_id: deckId, changes: picked }),
+    });
+    toast(`${r.applied.length} applied${r.skipped.length ? `, ${r.skipped.length} skipped` : ''}`);
+    if (r.skipped.length) console.warn('Skipped:', r.skipped);
+    document.getElementById('labChanges').innerHTML = '';
+  },
+
+  async saveNote() {
+    const deckId = +document.getElementById('labDeck').value;
+    const title = prompt('Name this session', new Date().toLocaleDateString());
+    if (!title) return;
+    await api('/api/lab/save', {
+      method: 'POST',
+      body: JSON.stringify({
+        deck_id: deckId, title,
+        prompt: document.getElementById('labPrompt').value,
+        response: document.getElementById('labResponse').value,
+      }),
+    });
+    toast('Session saved');
+    this.labDeckChanged();
+  },
+
+  async loadNote(id) {
+    const notes = await api('/api/lab/notes');
+    const n = notes.find((x) => x.id === id);
+    if (!n) return;
+    document.getElementById('labPrompt').value = n.prompt || '';
+    document.getElementById('labResponse').value = n.response || '';
+    this.parseResponse();
+  },
+
+  async deleteNote(id) {
+    await api(`/api/lab/notes/${id}`, { method: 'DELETE' });
+    this.labDeckChanged();
+  },
+
+  // --------------------------------------------------------------- import
+
+  async uploadCSV(file) {
+    const fd = new FormData();
+    fd.append('file', file);
+    toast(`Reading ${file.name}…`);
+    try {
+      const r = await api('/api/import', { method: 'POST', body: fd });
+      document.getElementById('importLog').innerHTML = `<div class="panel" style="max-width:640px">
+        <div class="eyebrow">Import complete</div>
+        <div class="breakdown">
+          <div class="r"><span>Rows read</span><span>${r.rows}</span></div>
+          <div class="r"><span>Deck binders found</span><span>${r.decks.length}</span></div>
+          <div class="r"><span>Cards needing lookup</span><span>${r.needs_lookup}</span></div>
+        </div>
+        <div class="chips mt">${r.decks.map((d) => `<span class="chip">${esc(d)}</span>`).join('')}</div>
+      </div>`;
+      toast(`Imported ${r.rows} rows across ${r.decks.length} decks`);
+      this.pollEnrich();
+      this.loadFootStats();
+    } catch (e) { toast(e.message, true); }
+  },
+
+  async enrich(force) {
+    await api(`/api/enrich/run?force=${force}`, { method: 'POST' });
+    this.pollEnrich();
+  },
+
+  async pollEnrich() {
+    const s = await api('/api/enrich/status');
+    const pct = s.total ? Math.round((s.done / s.total) * 100) : (s.pending ? 0 : 100);
+    document.getElementById('enrichBar').style.width = `${pct}%`;
+    document.getElementById('enrichMsg').textContent =
+      s.pending ? `${s.message} · ${s.pending} still to fetch` : s.message;
+    if (s.running) setTimeout(() => this.pollEnrich(), 900);
+    else if (state.view === 'collection') this.loadCollection(true);
+  },
+
+  // ------------------------------------------------------------- settings
+
+  async loadSettings() {
+    const s = await api('/api/settings');
+    document.getElementById('setEndpoint').value = s.local_endpoint || '';
+    document.getElementById('setModel').value = s.local_model || '';
+  },
+
+  async saveSettings() {
+    await api('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify({
+        local_endpoint: document.getElementById('setEndpoint').value.trim(),
+        local_model: document.getElementById('setModel').value.trim(),
+      }),
+    });
+    toast('Settings saved');
+  },
+
+  async resetAll() {
+    if (!confirm('Erase every deck, card, and note?')) return;
+    if (!confirm('Really erase everything? There is no undo.')) return;
+    try {
+      await api('/api/reset', { method: 'POST' });
+      toast('Everything erased. Import a CSV to start again.');
+      this.loadFootStats();
+    } catch (e) { toast(e.message, true); }
+  },
+
+  // -------------------------------------------------------------- updates
+
+  async checkUpdate(force) {
+    let v;
+    try { v = await api(`/api/version?force=${force ? 'true' : 'false'}`); }
+    catch (_) { return; }
+
+    state.version = v;
+    const el = document.getElementById('updateBanner');
+    if (!v.update_available) { el.classList.add('hidden'); return; }
+
+    el.innerHTML = `
+      <span class="grow">Version <b>${esc(v.latest)}</b> is available —
+        you're on ${esc(v.current)}.</span>
+      <a class="btn primary small" style="text-decoration:none"
+         href="${esc(v.download_url || '#')}" target="_blank" rel="noopener">Download</a>
+      <button class="btn small ghost" onclick="ui.dismissUpdate()">Later</button>
+      ${v.notes ? `<div class="notes">${esc(v.notes)}</div>` : ''}`;
+    el.classList.remove('hidden');
+  },
+
+  dismissUpdate() {
+    document.getElementById('updateBanner').classList.add('hidden');
+  },
+
+  // ---------------------------------------------------------------- modal
+
+  modal(html) {
+    const host = document.getElementById('modalHost');
+    host.innerHTML = `<div class="modal-bg" onclick="if(event.target===this)ui.closeModal()">
+      <div class="modal">${html}
+        <div class="foot"><button class="btn" onclick="ui.closeModal()">Close</button></div>
+      </div></div>`;
+  },
+
+  closeModal() { document.getElementById('modalHost').innerHTML = ''; },
+};
+
+// ------------------------------------------------------------------- wiring
+
+document.getElementById('nav').addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (btn) ui.go(btn.dataset.view);
+});
+
+document.getElementById('colorFilter').innerHTML = COLORS
+  .map((c) => `<button data-c="${c}" title="${c}"><i class="pip pip-${c}"></i></button>`).join('');
+
+document.getElementById('colorFilter').addEventListener('click', (e) => {
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  const c = btn.dataset.c;
+  state.collColors.has(c) ? state.collColors.delete(c) : state.collColors.add(c);
+  btn.classList.toggle('on');
+  ui.loadCollection(true);
+});
+
+['collType', 'collDeck', 'collSort', 'collUnassigned'].forEach((id) =>
+  document.getElementById(id).addEventListener('change', () => ui.loadCollection(true)));
+
+document.getElementById('collSearch')
+  .addEventListener('input', debounce(() => ui.loadCollection(true), 280));
+
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('csvFile');
+
+fileInput.addEventListener('change', (e) => {
+  if (e.target.files[0]) ui.uploadCSV(e.target.files[0]);
+});
+
+['dragenter', 'dragover'].forEach((ev) =>
+  drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach((ev) =>
+  drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('over'); }));
+
+drop.addEventListener('drop', (e) => {
+  const file = e.dataTransfer.files[0];
+  if (file) ui.uploadCSV(file);
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') ui.closeModal();
+});
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.combo')) ui.closeCombo();
+});
+
+// Populate the deck filter on the collection view.
+api('/api/decks').then((decks) => {
+  document.getElementById('collDeck').innerHTML =
+    '<option value="">Any deck</option>' +
+    decks.map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('');
+}).catch(() => { /* no decks yet */ });
+
+ui.go('decks');
+ui.checkUpdate(false);
