@@ -166,8 +166,8 @@
           <input type="checkbox" id="labIncludeColl" checked style="width:auto"> Include collection
         </label>
         <label class="row small faint" style="white-space:nowrap"
-               title="Cards outside the commander's colors. Useful when asking whether to switch commanders, noise otherwise.">
-          <input type="checkbox" id="labIncludeOff" checked style="width:auto"> Include off-color
+               title="Off by default so the prompt only lists cards you can actually add. Turn on to include cards outside the commander's colors — useful when asking whether to switch commanders.">
+          <input type="checkbox" id="labIncludeOff" style="width:auto"> Include off-color
         </label>
         <button class="btn" id="labLocalBtn" onclick="ui.labLocal()">Ask local model</button>
       </div>
@@ -177,6 +177,11 @@
           <div class="step"><span class="num">1</span><h4>Ask a question</h4></div>
           <textarea id="labQuestion" rows="3"
                     placeholder="What should I cut for more interaction? Is my curve too high? Suggest a wincon from cards I own."></textarea>
+          <div class="row small mt" style="flex-wrap:wrap;gap:6px">
+            <button class="btn small" onclick="ui.labPreset('Build out the rest of this deck to a full 100 cards using cards I own. Cover ramp, card draw, removal, a mana base, and a clear game plan, and explain the deck&#39;s strategy.')">Build out the rest</button>
+            <button class="btn small" onclick="ui.labPreset('What should I cut for more interaction and removal?')">Suggest cuts</button>
+            <button class="btn small" onclick="ui.labPreset('Review my mana base and curve — what lands or ramp am I missing?')">Fix the mana</button>
+          </div>
           <div class="row mt">
             <button class="btn primary" onclick="ui.buildPrompt()">Build prompt</button>
             <button class="btn" onclick="ui.copyPrompt()">Copy to clipboard</button>

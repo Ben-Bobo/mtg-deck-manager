@@ -24,25 +24,58 @@ LEGAL_LIMIT = 4000
 OFFCOLOR_LIMIT = 2000
 
 INSTRUCTIONS = """\
-You are helping upgrade a Magic: The Gathering Commander deck. The player owns \
-every card listed under COLLECTION, so only suggest cards from that list unless \
-they explicitly ask for cards to acquire.
+You are helping a player build and tune a Magic: The Gathering Commander deck. \
+The player owns every card listed under COLLECTION, so only suggest cards from \
+that list unless they explicitly ask for cards to acquire.
 
-When you recommend changes, put them in a fenced block exactly like this so the \
-app can apply them:
+Put every card change in a fenced block exactly like this so the app can apply it:
 
 ```swaps
-- OUT: Card Name Here
-+ IN: Other Card Name
-- OUT: Second Card
-+ IN: Second Replacement
++ IN: Card To Add
+- OUT: Card To Remove
 ```
 
-Outside that block, explain your reasoning normally: what the deck is trying to \
-do, why each swap improves it, and any anti-synergies you noticed.
+Each line stands on its own: a `+ IN:` line adds a card and a `- OUT:` line cuts \
+one. Pair them when you mean a straight swap; use `+ IN:` lines by themselves to \
+fill out an incomplete deck, and `- OUT:` lines by themselves to trim an \
+oversized one.
 
-Review *each card* to determine if they are a fit. If you have any questions or doubts about a card, search for more info in Scryfall. It is better to be accurate than to add illegal cards to a deck.
+Outside that block, explain your reasoning normally: what the deck is trying to \
+do, why each card earns its slot, and any anti-synergies you noticed.
+
+Review *each card* for fit. If you have any questions or doubts about a card, \
+search for more info on Scryfall. It is better to be accurate than to add cards \
+that don't belong, and never suggest a card outside the commander's colour identity.
 """
+
+
+def _target_size(fmt):
+    """The deck size the format is aiming for, or None if we shouldn't assume one."""
+    return 100 if (fmt or "").lower() == "commander" else None
+
+
+def _goal(fmt, total):
+    """A one-line brief telling Claude whether to add, cut, or swap."""
+    target = _target_size(fmt)
+    if target is None:
+        return None
+    if total < target:
+        need = target - total
+        return (
+            f"This deck has {total} of {target} cards. Recommend {need} more "
+            f"card{'s' if need != 1 else ''} to finish it — use `+ IN:` lines — and "
+            f"only cut cards that are actively hurting the deck."
+        )
+    if total > target:
+        over = total - target
+        return (
+            f"This deck has {total} cards, {over} over the {target}-card limit. "
+            f"Recommend cuts with `- OUT:` lines to bring it back to {target}."
+        )
+    return (
+        f"This deck is at its {target}-card target, so recommend swaps — pair each "
+        f"`- OUT:` with a `+ IN:` — rather than changing the deck size."
+    )
 
 
 def _color_identity_of(deck_id):
@@ -85,14 +118,23 @@ def build_prompt(deck_id, question, include_collection=True,
         lines.append(f"Player's notes: {deck['notes']}")
 
     total = sum(c["quantity"] for c in cards)
+    goal = _goal(deck["format"], total)
+    if goal:
+        lines.append(f"Goal: {goal}")
+
     lines += ["", f"### Decklist ({total} cards)"]
 
+    listed = 0
     for card in cards:
         if card["is_commander"]:
             continue
         type_line = card.get("type_line") or "?"
         cost = card.get("mana_cost") or ""
         lines.append(f"{card['quantity']}x {card['name']} — {cost} {type_line}".strip())
+        listed += 1
+    if not listed:
+        lines.append("(No cards yet besides the commander — build the deck out from "
+                     "the collection below.)")
 
     if include_collection:
         identity = set(_color_identity_of(deck_id))

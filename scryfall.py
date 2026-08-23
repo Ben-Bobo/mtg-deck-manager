@@ -211,9 +211,33 @@ def search_by_name(name):
         return card
 
 
-def autocomplete(partial):
+def autocomplete(partial, identity=None):
+    """Suggest card names for a partial query.
+
+    With no identity, uses Scryfall's fast name-autocomplete. When an identity is
+    given (a set of colour letters, possibly empty for a colourless commander),
+    autocomplete can't express the colour constraint, so fall back to a full
+    search with `id<=` so only names inside that identity come back.
+    """
     with httpx.Client(headers=HEADERS, timeout=15) as client:
-        resp = client.get(f"{API}/cards/autocomplete", params={"q": partial})
-        if resp.status_code != 200:
+        if identity is None:
+            resp = client.get(f"{API}/cards/autocomplete", params={"q": partial})
+            if resp.status_code != 200:
+                return []
+            return resp.json().get("data", [])
+
+        # "c" is Scryfall's token for colourless; id<=c matches only colourless.
+        token = "".join(sorted(identity)).lower() or "c"
+        resp = client.get(
+            f"{API}/cards/search",
+            params={"q": f"{partial} id<={token}", "unique": "cards", "order": "name"},
+        )
+        if resp.status_code != 200:  # 404 just means nothing matched
             return []
-        return resp.json().get("data", [])
+        seen, names = set(), []
+        for card in resp.json().get("data", []):
+            name = card.get("name")
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+        return names

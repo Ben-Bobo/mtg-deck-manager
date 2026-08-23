@@ -289,11 +289,20 @@ const ui = {
     clearTimeout(state.comboTimer);
     state.comboTimer = setTimeout(async () => {
       let data;
-      try { data = await api(`/api/cardsearch?q=${encodeURIComponent(q)}`); }
+      // Scope the search to this deck so results respect the commander's colours.
+      const url = `/api/cardsearch?q=${encodeURIComponent(q)}`
+        + (state.deck ? `&deck_id=${state.deck.id}` : '');
+      try { data = await api(url); }
       catch (_) { return; }
 
       state.comboOpts = [];
       let html = '';
+
+      // A non-null identity means a commander is set and results are filtered.
+      if (data.identity) {
+        html += `<div class="combo-note">Limited to your commander's colours
+                   ${pips(data.identity)}</div>`;
+      }
 
       for (const card of data.results) {
         html += `<div class="combo-group">${esc(card.name)}
@@ -326,7 +335,13 @@ const ui = {
         }
       }
 
-      menu.innerHTML = html || '<div class="combo-opt"><span class="nm faint">No matches</span></div>';
+      if (!state.comboOpts.length) {
+        const why = data.identity
+          ? 'No matches in your commander\'s colours'
+          : 'No matches';
+        html += `<div class="combo-opt"><span class="nm faint">${why}</span></div>`;
+      }
+      menu.innerHTML = html;
       menu.classList.remove('hidden');
       state.comboCursor = -1;
     }, 180);
@@ -781,6 +796,11 @@ Deck
            <button class="btn small danger" onclick="ui.deleteNote(${n.id})">Delete</button>
          </div>`).join('')}`
       : '';
+  },
+
+  labPreset(text) {
+    document.getElementById('labQuestion').value = text;
+    this.buildPrompt();
   },
 
   async buildPrompt() {

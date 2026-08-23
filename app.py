@@ -604,11 +604,28 @@ def collection_stats():
 
 
 @app.get("/api/cardsearch")
-def card_search(q: str = "", limit: int = 10, include_scryfall: bool = True):
-    """Name search that returns every printing, so a specific one can be picked."""
+def card_search(q: str = "", limit: int = 10, include_scryfall: bool = True,
+                deck_id: int | None = None):
+    """Name search that returns every printing, so a specific one can be picked.
+
+    When deck_id points at a deck with a commander, results are limited to that
+    commander's colour identity (rule 903.4: a card is legal only if its identity
+    is a subset of the commander's; colourless cards always qualify).
+    """
     q = (q or "").strip()
     if len(q) < 2:
         return {"results": []}
+
+    identity = None
+    if deck_id is not None:
+        commander = db.query_one(
+            """SELECT c.color_identity
+               FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+               WHERE dc.deck_id = ? AND dc.is_commander = 1 LIMIT 1""",
+            (deck_id,),
+        )
+        if commander:
+            identity = set(db.jload(commander["color_identity"], []))
 
     rows = db.query(
         """SELECT c.scryfall_id, c.name, c.set_code, c.set_name, c.collector_number,
@@ -628,6 +645,9 @@ def card_search(q: str = "", limit: int = 10, include_scryfall: bool = True):
     grouped: dict[str, dict] = {}
     for row in rows:
         row["color_identity"] = db.jload(row["color_identity"], [])
+        # Skip anything outside the commander's identity when one is set.
+        if identity is not None and not set(row["color_identity"]) <= identity:
+            continue
         entry = grouped.setdefault(
             row["name"], {"name": row["name"], "owned": 0, "printings": []}
         )
@@ -640,11 +660,17 @@ def card_search(q: str = "", limit: int = 10, include_scryfall: bool = True):
     suggestions = []
     if not results and include_scryfall:
         try:
-            suggestions = scryfall.autocomplete(q)[:limit]
+            suggestions = scryfall.autocomplete(q, identity)[:limit]
         except Exception:  # noqa: BLE001 - offline is fine, just no suggestions
             suggestions = []
 
-    return {"results": results, "suggestions": suggestions}
+    return {
+        "results": results,
+        "suggestions": suggestions,
+        # None means "no commander, nothing filtered"; a list (even empty, for a
+        # colourless commander) tells the UI a filter is in effect.
+        "identity": sorted(identity) if identity is not None else None,
+    }
 
 
 @app.get("/api/decks/{deck_id}/legality")
