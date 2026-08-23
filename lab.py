@@ -16,9 +16,12 @@ import db
 
 BASICS = {"Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"}
 
-# Cards outside the commander's colors are listed as context but can't be
-# played, so they get a tighter cap than the legal pool.
-OFFCOLOR_LIMIT = 400
+# Safety caps only. A prompt of ~4000 cards is roughly 50k tokens, which Claude
+# handles comfortably, so these exist to stop a pathological collection blowing
+# up the request rather than to trim normal ones. Nothing under these numbers is
+# ever cut, and if a cut does happen the prompt says so explicitly.
+LEGAL_LIMIT = 4000
+OFFCOLOR_LIMIT = 2000
 
 INSTRUCTIONS = """\
 You are helping upgrade a Magic: The Gathering Commander deck. The player owns \
@@ -37,6 +40,8 @@ app can apply them:
 
 Outside that block, explain your reasoning normally: what the deck is trying to \
 do, why each swap improves it, and any anti-synergies you noticed.
+
+Review *each card* to determine if they are a fit. If you have any questions or doubts about a card, search for more info in Scryfall. It is better to be accurate than to add illegal cards to a deck.
 """
 
 
@@ -52,7 +57,8 @@ def _color_identity_of(deck_id):
     return db.jload(rows[0]["color_identity"], [])
 
 
-def build_prompt(deck_id, question, include_collection=True, collection_limit=1500):
+def build_prompt(deck_id, question, include_collection=True,
+                 collection_limit=LEGAL_LIMIT, include_offcolor=True):
     deck = db.query_one("SELECT * FROM decks WHERE id = ?", (deck_id,))
     if not deck:
         return None
@@ -127,18 +133,23 @@ def build_prompt(deck_id, question, include_collection=True, collection_limit=15
         ]
         lines += legal[:collection_limit]
         if len(legal) > collection_limit:
-            lines.append(f"...and {len(legal) - collection_limit} more.")
+            lines.append(
+                f"[Truncated: {len(legal) - collection_limit} more playable cards "
+                f"were omitted to keep this prompt a workable size.]"
+            )
 
-        if offcolor:
+        if offcolor and include_offcolor:
             lines += [
                 "",
                 f"### COLLECTION — outside color identity, illegal in this deck "
                 f"({len(offcolor)} cards)",
             ]
-            offcolor_limit = OFFCOLOR_LIMIT
-            lines += offcolor[:offcolor_limit]
-            if len(offcolor) > offcolor_limit:
-                lines.append(f"...and {len(offcolor) - offcolor_limit} more.")
+            lines += offcolor[:OFFCOLOR_LIMIT]
+            if len(offcolor) > OFFCOLOR_LIMIT:
+                lines.append(
+                    f"[Truncated: {len(offcolor) - OFFCOLOR_LIMIT} more off-color "
+                    f"cards omitted. These are illegal in this deck anyway.]"
+                )
 
     lines += ["", "### QUESTION", question or "How should I upgrade this deck?"]
     return "\n".join(lines)

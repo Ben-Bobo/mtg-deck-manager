@@ -63,6 +63,8 @@
         </div>
       </div>
 
+      <div id="legality"></div>
+
       <div class="deck-layout">
         <div>
           <div class="toolbar">
@@ -162,6 +164,10 @@
         <select id="labDeck" class="grow" onchange="ui.labDeckChanged()"></select>
         <label class="row small faint" style="white-space:nowrap">
           <input type="checkbox" id="labIncludeColl" checked style="width:auto"> Include collection
+        </label>
+        <label class="row small faint" style="white-space:nowrap"
+               title="Cards outside the commander's colors. Useful when asking whether to switch commanders, noise otherwise.">
+          <input type="checkbox" id="labIncludeOff" checked style="width:auto"> Include off-color
         </label>
         <button class="btn" id="labLocalBtn" onclick="ui.labLocal()">Ask local model</button>
       </div>

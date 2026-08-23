@@ -56,7 +56,7 @@ exe = EXE(
     # console=True keeps a terminal window open alongside the browser. It shows
     # the local address and any startup error, which is worth the extra window
     # when the person running it can't check a log file.
-    console=True,
+    console=False,
     disable_windowed_traceback=False,
     target_arch=None,
     codesign_identity=None,

@@ -151,10 +151,52 @@ const ui = {
     this.renderDeckCards();
     this.renderCurve(s);
     this.renderBreakdown(s);
+    this.checkLegality(id);
 
     document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
     document.getElementById('view-deck').classList.remove('hidden');
     state.view = 'deck';
+  },
+
+  async checkLegality(deckId) {
+    const host = document.getElementById('legality');
+    host.innerHTML = '';
+    let r;
+    try { r = await api(`/api/decks/${deckId}/legality`); } catch (_) { return; }
+
+    if (!r.checked) {
+      host.innerHTML = `<div class="legal-ok">${esc(r.reason)}</div>`;
+      return;
+    }
+    if (r.ok) {
+      host.innerHTML = `<div class="legal-ok">All ${r.total} cards are inside
+        ${esc(r.commander)}'s colour identity ${pips(r.identity)}.</div>`;
+      return;
+    }
+
+    let html = '<div class="legal-warn">';
+    if (r.illegal.length) {
+      html += `<h4>${r.illegal.length} card(s) outside ${esc(r.commander)}'s
+        colour identity ${pips(r.identity)}</h4>`;
+      html += r.illegal.map((c) => `<div class="item">
+        <span class="nm">${esc(c.name)}</span>
+        <span class="why">${esc(c.mana_cost || '')} — identity
+          ${c.identity.join('') || 'colourless'}, illegal:
+          <b>${c.offending.join('')}</b></span>
+        <button class="btn small danger" onclick="ui.bumpTo0('${c.scryfall_id}')">Remove</button>
+      </div>`).join('');
+    }
+    if (r.unknown.length) {
+      html += `<h4 style="margin-top:10px">${r.unknown.length} card(s) not checked</h4>
+        <div class="why">No Scryfall data yet — run a lookup on the Import screen.</div>`;
+    }
+    host.innerHTML = html + '</div>';
+  },
+
+  async bumpTo0(scryfallId) {
+    await api(`/api/decks/${state.deck.id}/cards/${scryfallId}`, { method: 'DELETE' });
+    toast('Removed');
+    this.openDeck(state.deck.id);
   },
 
   renderDeckCards() {
@@ -750,6 +792,7 @@ Deck
         deck_id: deckId,
         question: document.getElementById('labQuestion').value,
         include_collection: document.getElementById('labIncludeColl').checked,
+        include_offcolor: document.getElementById('labIncludeOff').checked,
       }),
     });
     document.getElementById('labPrompt').value = r.prompt;

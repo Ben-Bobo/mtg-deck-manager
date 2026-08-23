@@ -647,6 +647,72 @@ def card_search(q: str = "", limit: int = 10, include_scryfall: bool = True):
     return {"results": results, "suggestions": suggestions}
 
 
+@app.get("/api/decks/{deck_id}/legality")
+def deck_legality(deck_id: int):
+    """Flag cards outside the commander's colour identity.
+
+    Commander rule 903.4: a card is legal only if every colour in its identity
+    also appears in the commander's. Colourless cards are always legal.
+    """
+    deck = db.query_one("SELECT * FROM decks WHERE id = ?", (deck_id,))
+    if not deck:
+        raise HTTPException(404, "No deck with that id.")
+
+    commander = db.query_one(
+        """SELECT dc.name, c.color_identity
+           FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+           WHERE dc.deck_id = ? AND dc.is_commander = 1 LIMIT 1""",
+        (deck_id,),
+    )
+    if not commander:
+        return {
+            "checked": False,
+            "reason": "No commander set for this deck, so there's nothing to check against.",
+        }
+
+    identity = set(db.jload(commander["color_identity"], []))
+
+    cards = db.query(
+        """SELECT dc.scryfall_id, dc.quantity, dc.is_commander,
+                  COALESCE(c.name, dc.name) AS name,
+                  c.color_identity, c.mana_cost, c.type_line, c.enriched
+           FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+           WHERE dc.deck_id = ?""",
+        (deck_id,),
+    )
+
+    illegal, unknown, total = [], [], 0
+    for card in cards:
+        total += card["quantity"]
+        if card["is_commander"]:
+            continue
+        if not card.get("enriched"):
+            unknown.append({"name": card["name"], "scryfall_id": card["scryfall_id"]})
+            continue
+
+        card_identity = set(db.jload(card["color_identity"], []))
+        offending = card_identity - identity
+        if offending:
+            illegal.append({
+                "name": card["name"],
+                "scryfall_id": card["scryfall_id"],
+                "identity": sorted(card_identity),
+                "offending": sorted(offending),
+                "mana_cost": card.get("mana_cost"),
+                "type_line": card.get("type_line"),
+            })
+
+    return {
+        "checked": True,
+        "commander": commander["name"],
+        "identity": sorted(identity),
+        "total": total,
+        "illegal": sorted(illegal, key=lambda c: c["name"]),
+        "unknown": unknown,
+        "ok": not illegal and not unknown,
+    }
+
+
 @app.get("/api/decks/{deck_id}/export", response_class=PlainTextResponse)
 def export_deck(deck_id: int):
     cards = db.query(
@@ -672,6 +738,7 @@ class PromptIn(BaseModel):
     deck_id: int
     question: str = ""
     include_collection: bool = True
+    include_offcolor: bool = True
 
 
 class ParseIn(BaseModel):
@@ -693,7 +760,8 @@ class LocalChatIn(BaseModel):
 @app.post("/api/lab/prompt")
 def lab_prompt(payload: PromptIn):
     prompt = lab.build_prompt(
-        payload.deck_id, payload.question, payload.include_collection
+        payload.deck_id, payload.question, payload.include_collection,
+        include_offcolor=payload.include_offcolor,
     )
     if prompt is None:
         raise HTTPException(404, "No deck with that id.")
