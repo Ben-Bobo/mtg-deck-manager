@@ -6,6 +6,8 @@ form relies on re-importing the module, which doesn't exist inside a bundle),
 and it finds a free port instead of failing when 8000 is taken.
 """
 
+import io
+import os
 import socket
 import sys
 import threading
@@ -18,6 +20,21 @@ import paths
 from app import app
 
 PREFERRED_PORTS = [8000, 8001, 8080, 8765, 8899]
+
+
+def ensure_std_streams():
+    """A windowed (console=False) PyInstaller build leaves sys.stdin/stdout/
+    stderr set to None. Anything that touches them then dies -- uvicorn's log
+    formatter calls sys.stdout.isatty(), our own print() writes to stdout, and
+    the error fallback calls input(). Point the missing streams at os.devnull so
+    all of that becomes a harmless no-op instead of a crash."""
+    devnull = open(os.devnull, "w", encoding="utf-8")
+    if sys.stdout is None:
+        sys.stdout = devnull
+    if sys.stderr is None:
+        sys.stderr = devnull
+    if sys.stdin is None:
+        sys.stdin = io.StringIO("")
 
 
 def free_port():
@@ -45,6 +62,7 @@ def open_when_ready(url, port):
 
 
 def main():
+    ensure_std_streams()
     port = free_port()
     url = f"http://127.0.0.1:{port}"
 
@@ -63,7 +81,10 @@ def main():
         pass
     except Exception as exc:  # noqa: BLE001 - keep the console open to show why
         print(f"\n  The server stopped: {exc}")
-        input("  Press Enter to close.")
+        # No console (windowed build) means no one to press Enter, and stdin is
+        # the devnull stand-in -- input() would just raise EOFError, so skip it.
+        if sys.stdin.isatty():
+            input("  Press Enter to close.")
         sys.exit(1)
 
 
