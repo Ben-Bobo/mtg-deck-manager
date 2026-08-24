@@ -25,6 +25,37 @@ REQUEST_DELAY = 0.12
 progress = {"running": False, "done": 0, "total": 0, "errors": 0, "message": "Idle"}
 _lock = threading.Lock()
 
+# One shared gate keeps every call site (bulk paste, autocomplete, single
+# lookups) spaced out. Without it, pasting a 50-card list fires 50 requests
+# back-to-back and Scryfall starts returning 429s, which used to look like
+# "card not found".
+_request_lock = threading.Lock()
+_last_request = 0.0
+
+
+def _throttle():
+    global _last_request
+    with _request_lock:
+        wait = REQUEST_DELAY - (time.monotonic() - _last_request)
+        if wait > 0:
+            time.sleep(wait)
+        _last_request = time.monotonic()
+
+
+def _get(client, path, params, retries=3):
+    """GET a Scryfall endpoint with pacing and 429 back-off."""
+    resp = None
+    for attempt in range(retries + 1):
+        _throttle()
+        resp = client.get(f"{API}{path}", params=params)
+        if resp.status_code == 429 and attempt < retries:
+            retry_after = resp.headers.get("Retry-After")
+            time.sleep(float(retry_after) if retry_after
+                       else REQUEST_DELAY * (attempt + 2))
+            continue
+        return resp
+    return resp
+
 
 def _store(card):
     """Write one Scryfall card object into the cards table."""
@@ -203,7 +234,7 @@ def _name_for(scryfall_id):
 def search_by_name(name):
     """Look up a card by name for adding cards that aren't in the collection."""
     with httpx.Client(headers=HEADERS, timeout=20) as client:
-        resp = client.get(f"{API}/cards/named", params={"fuzzy": name})
+        resp = _get(client, "/cards/named", {"fuzzy": name})
         if resp.status_code != 200:
             return None
         card = resp.json()
@@ -221,16 +252,16 @@ def autocomplete(partial, identity=None):
     """
     with httpx.Client(headers=HEADERS, timeout=15) as client:
         if identity is None:
-            resp = client.get(f"{API}/cards/autocomplete", params={"q": partial})
+            resp = _get(client, "/cards/autocomplete", {"q": partial})
             if resp.status_code != 200:
                 return []
             return resp.json().get("data", [])
 
         # "c" is Scryfall's token for colourless; id<=c matches only colourless.
         token = "".join(sorted(identity)).lower() or "c"
-        resp = client.get(
-            f"{API}/cards/search",
-            params={"q": f"{partial} id<={token}", "unique": "cards", "order": "name"},
+        resp = _get(
+            client, "/cards/search",
+            {"q": f"{partial} id<={token}", "unique": "cards", "order": "name"},
         )
         if resp.status_code != 200:  # 404 just means nothing matched
             return []

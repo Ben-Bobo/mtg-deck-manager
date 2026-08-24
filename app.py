@@ -335,19 +335,40 @@ def add_card(deck_id: int, payload: CardIn):
     name = payload.name
 
     if not scryfall_id and name:
+        # Prefer a printing you own whose copies aren't already committed to
+        # another deck, so pasting a list grabs a free copy instead of piling
+        # onto an over-assigned one. "free" can go negative if every copy is
+        # spoken for; the least-committed printing still wins.
         owned = db.query_one(
-            """SELECT c.scryfall_id, c.name FROM cards c
+            """SELECT c.scryfall_id, c.name,
+                      SUM(ci.quantity) AS owned,
+                      SUM(ci.quantity) - COALESCE(
+                        (SELECT SUM(dc.quantity) FROM deck_cards dc
+                         WHERE dc.scryfall_id = c.scryfall_id), 0) AS free
+               FROM cards c
                JOIN collection_items ci ON ci.scryfall_id = c.scryfall_id
-               WHERE c.name = ? COLLATE NOCASE LIMIT 1""",
+               WHERE c.name = ? COLLATE NOCASE
+               GROUP BY c.scryfall_id
+               ORDER BY free DESC, owned DESC LIMIT 1""",
             (name,),
         )
         if owned:
             scryfall_id, name = owned["scryfall_id"], owned["name"]
         else:
-            card = scryfall.search_by_name(name)
-            if not card:
-                raise HTTPException(404, f"Scryfall has no card called \"{name}\".")
-            scryfall_id, name = card["id"], card["name"]
+            # Not owned, but we may already have this card cached from a prior
+            # lookup — use that before spending a (rate-limited) Scryfall call.
+            known = db.query_one(
+                """SELECT scryfall_id, name FROM cards
+                   WHERE name = ? COLLATE NOCASE AND enriched = 1 LIMIT 1""",
+                (name,),
+            )
+            if known:
+                scryfall_id, name = known["scryfall_id"], known["name"]
+            else:
+                card = scryfall.search_by_name(name)
+                if not card:
+                    raise HTTPException(404, f"Scryfall has no card called \"{name}\".")
+                scryfall_id, name = card["id"], card["name"]
 
     if not scryfall_id:
         raise HTTPException(400, "Give either a card name or a Scryfall id.")
