@@ -53,9 +53,10 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    # console=True keeps a terminal window open alongside the browser. It shows
-    # the local address and any startup error, which is worth the extra window
-    # when the person running it can't check a log file.
+    # Windowed: no terminal alongside the browser. The app is only worth having
+    # a window for while a page is open, and it now ends itself a few seconds
+    # after the last one closes (see watch_for_empty in main.py), so there is
+    # nothing left running for a console to babysit.
     console=False,
     disable_windowed_traceback=False,
     target_arch=None,

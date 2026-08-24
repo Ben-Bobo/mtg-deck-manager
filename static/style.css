@@ -126,6 +126,30 @@ body {
 
 .sidebar-foot b { color: var(--text-dim); font-weight: 600; font-family: var(--mono); }
 
+/* Quiet enough to ignore, always there when you need to quote a version. */
+.version-line {
+  display: block;
+  width: 100%;
+  padding: 7px 14px 9px;
+  background: none;
+  border: none;
+  border-top: 1px solid var(--line-soft);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--text-faint);
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.version-line:hover { color: var(--text-dim); }
+
+/* A newer build exists -- the banner says so loudly, this just stays lit. */
+.version-line.has-update { color: var(--gold); }
+.version-line.has-update::after { content: ' \2191  update'; }
+
 .main { padding: 26px 30px 60px; max-width: 1500px; min-width: 0; }
 
 /* --------------------------------------------------------------- headers */
@@ -319,16 +343,37 @@ label.field span {
 
 .card-list { display: flex; flex-direction: column; gap: 1px; }
 
+/* A grid, not a flex row. As flex, every row sized its own columns, so a row
+   carrying chips pushed its type and cost left while the row above didn't --
+   which reads as random indenting down the list. Fixed tracks give every row
+   in every group the same column edges. */
 .card-row {
-  display: flex;
+  display: grid;
+  /* Proportional rather than fixed widths: a grid hands fixed tracks their
+     space before any fr track, which would leave the name -- the column that
+     matters most -- pinned at its minimum on a narrow window. */
+  grid-template-columns:
+    3px                  /* color spine    */
+    28px                 /* quantity       */
+    minmax(0, 1.8fr)     /* name           */
+    minmax(0, 1.2fr)     /* type line      */
+    minmax(0, 1fr)       /* chips          */
+    84px;                /* mana cost      */
   align-items: center;
-  gap: 11px;
+  column-gap: 11px;
   padding: 7px 11px;
   background: var(--panel);
   border: 1px solid transparent;
   border-radius: var(--radius);
   cursor: pointer;
   min-height: 40px;
+}
+
+/* Deck rows carry the +/-/star buttons; collection rows don't. The track is
+   reserved either way so nothing shifts when the buttons fade in on hover. */
+.card-row.with-actions {
+  grid-template-columns:
+    3px 28px minmax(0, 1.8fr) minmax(0, 1.2fr) minmax(0, 1fr) 84px 84px;
 }
 
 .card-row:hover { background: var(--raised); border-color: var(--line); }
@@ -338,14 +383,10 @@ label.field span {
   font-family: var(--mono);
   font-size: 12px;
   color: var(--text-dim);
-  min-width: 26px;
   text-align: right;
-  flex-shrink: 0;
 }
 
 .card-row .name {
-  flex: 1;
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -354,7 +395,6 @@ label.field span {
 .card-row .type {
   color: var(--text-faint);
   font-size: 12px;
-  flex: 0 1 240px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -364,16 +404,13 @@ label.field span {
   font-family: var(--mono);
   font-size: 11.5px;
   color: var(--text-dim);
-  flex: 0 1 auto;
-  min-width: 62px;
-  max-width: 124px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   text-align: right;
 }
 
-.card-row .actions { display: flex; gap: 4px; flex-shrink: 0; opacity: 0; }
+.card-row .actions { display: flex; gap: 4px; justify-content: flex-end; opacity: 0; }
 .card-row:hover .actions { opacity: 1; }
 .card-row .actions button {
   background: var(--hover);
@@ -390,7 +427,7 @@ label.field span {
 .card-row .actions button.rm:hover { color: var(--bad); border-color: var(--bad); }
 
 /* Deck assignment chips */
-.chips { display: flex; gap: 4px; flex: 0 1 auto; min-width: 0; flex-wrap: wrap; max-width: 260px; }
+.chips { display: flex; gap: 4px; min-width: 0; flex-wrap: wrap; overflow: hidden; }
 
 .chip {
   font-size: 10.5px;
@@ -780,6 +817,33 @@ label.field span {
 .mt { margin-top: 16px; }
 .mb { margin-bottom: 14px; }
 
+/* ------------------------------------------------------------ data folder */
+
+.path-box {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 11px;
+  margin-bottom: 12px;
+  background: var(--raised);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+}
+
+.path-box code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+
+.path-box .faint { white-space: nowrap; }
+
+.warn { color: var(--gold); }
+
+.btn[disabled] { opacity: 0.45; cursor: not-allowed; }
+
 /* ------------------------------------------------------------ responsive */
 
 @media (max-width: 1080px) {
@@ -794,8 +858,19 @@ label.field span {
   .nav button { border-left: none; border-bottom: 2px solid transparent; white-space: nowrap; }
   .nav button.on { border-left: none; border-bottom-color: var(--gold); }
   .sidebar-foot { display: none; }
+  /* The sidebar is a horizontal strip here, so the version reads as the last
+     item in the row rather than a full-width band. */
+  .version-line {
+    width: auto;
+    padding: 8px 12px;
+    border-top: none;
+    border-left: 1px solid var(--line-soft);
+    margin-left: auto;
+  }
   .main { padding: 18px 15px 50px; }
   .card-row .type, .card-row .chips { display: none; }
+  .card-row { grid-template-columns: 3px 28px minmax(0, 1fr) 78px; }
+  .card-row.with-actions { grid-template-columns: 3px 28px minmax(0, 1fr) 78px 84px; }
   .card-row .actions { opacity: 1; }
   .card-detail { grid-template-columns: 1fr; }
 }

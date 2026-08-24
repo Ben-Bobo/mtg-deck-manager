@@ -12,6 +12,8 @@ const state = {
   comboPick: null,
   comboTimer: null,
   version: null,
+  storage: null,
+  alive: null,
 };
 
 const COLORS = ['W', 'U', 'B', 'R', 'G', 'C'];
@@ -73,6 +75,12 @@ function front(text) {
   return String(text ?? '').split(' // ')[0];
 }
 
+function fmtSize(bytes) {
+  if (!bytes) return 'empty';
+  const mb = bytes / 1048576;
+  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 function debounce(fn, ms) {
   let t;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
@@ -108,6 +116,7 @@ const ui = {
         <div><b>${(s.printings || 0).toLocaleString()}</b> unique printings</div>
         <div><b>${s.decks}</b> decks · <b>${s.assigned}</b> committed</div>
         <div><b>$${(s.value || 0).toLocaleString()}</b> est. value</div>`;
+      if (s.version && !state.version) this.showVersion({ current: s.version });
     } catch (_) { /* sidebar stats are optional */ }
   },
 
@@ -238,7 +247,7 @@ const ui = {
       ? `<span class="chip conflict">own ${c.owned}</span>` : '';
     const cmdr = c.is_commander ? '<span class="chip cmdr">commander</span>' : '';
 
-    return `<div class="card-row ${c.is_commander ? 'is-commander' : ''}"
+    return `<div class="card-row with-actions ${c.is_commander ? 'is-commander' : ''}"
                  onclick="ui.showCard('${c.scryfall_id}')">
       <i class="spine" style="${spineStyle(c.color_identity)}"></i>
       <span class="qty">${c.quantity}×</span>
@@ -1054,6 +1063,66 @@ Deck
     const s = await api('/api/settings');
     document.getElementById('setEndpoint').value = s.local_endpoint || '';
     document.getElementById('setModel').value = s.local_model || '';
+    this.loadStorage();
+  },
+
+  // ---------------------------------------------------------- data folder
+
+  async loadStorage() {
+    let s;
+    try { s = await api('/api/storage'); } catch (_) { return; }
+    state.storage = s;
+
+    document.getElementById('dataPath').textContent = s.path;
+    document.getElementById('dataSize').textContent = `${fmtSize(s.db_bytes)} database`;
+
+    const input = document.getElementById('setDataDir');
+    if (document.activeElement !== input) input.value = s.path;
+    input.disabled = s.locked;
+
+    const note = document.getElementById('dataNote');
+    note.textContent = s.note
+      || (s.locked ? 'DECKMANAGER_DATA is set, so this folder is fixed until you clear it.' : '');
+    note.classList.toggle('hidden', !note.textContent);
+
+    document.getElementById('dataMoveBtn').disabled = s.locked;
+    const def = document.getElementById('dataDefaultBtn');
+    def.disabled = s.locked || s.is_default;
+    def.title = s.is_default ? 'Already the default folder' : `Move back to ${s.default_path}`;
+  },
+
+  async openDataFolder() {
+    try { await api('/api/storage/open', { method: 'POST' }); }
+    catch (e) { toast(e.message, true); }
+  },
+
+  useDefaultData() {
+    if (state.storage) this.moveData(state.storage.default_path);
+  },
+
+  async moveData(where) {
+    const target = String(where || document.getElementById('setDataDir').value).trim();
+    if (!target) { toast('Type a folder first', true); return; }
+    if (state.storage && target === state.storage.path) { toast('Already there'); return; }
+    if (!confirm(`Move your collection database to ${target}?`)) return;
+
+    try {
+      const r = await api('/api/storage', {
+        method: 'POST',
+        body: JSON.stringify({ path: target }),
+      });
+      state.storage = r;
+      this.loadStorage();
+      if (r.adopted) {
+        // A different database is in play now, so every list on screen is
+        // stale. Simplest honest answer: start the page over.
+        toast('Using the database already in that folder — reloading');
+        setTimeout(() => location.reload(), 900);
+      } else {
+        toast(r.moved ? 'Data moved' : 'Data folder set');
+        this.loadFootStats();
+      }
+    } catch (e) { toast(e.message, true); }
   },
 
   async saveSettings() {
@@ -1079,14 +1148,28 @@ Deck
 
   // -------------------------------------------------------------- updates
 
+  showVersion(v) {
+    const el = document.getElementById('versionLine');
+    el.textContent = `v${v.current || ''}`;
+    el.classList.toggle('has-update', !!v.update_available);
+    el.title = v.update_available
+      ? `Version ${v.latest} is available`
+      : 'Check for a newer build';
+  },
+
   async checkUpdate(force) {
     let v;
     try { v = await api(`/api/version?force=${force ? 'true' : 'false'}`); }
-    catch (_) { return; }
+    catch (_) { if (force) toast("Couldn't reach GitHub", true); return; }
 
     state.version = v;
+    this.showVersion(v);
     const el = document.getElementById('updateBanner');
-    if (!v.update_available) { el.classList.add('hidden'); return; }
+    if (!v.update_available) {
+      el.classList.add('hidden');
+      if (force) toast(v.error || `You're on the latest build (v${v.current})`);
+      return;
+    }
 
     el.innerHTML = `
       <span class="grow">Version <b>${esc(v.latest)}</b> is available —
@@ -1171,6 +1254,14 @@ api('/api/decks').then((decks) => {
     '<option value="">Any deck</option>' +
     decks.map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('');
 }).catch(() => { /* no decks yet */ });
+
+// The exe is a local server and the browser is only a client, so nothing would
+// otherwise tell it the tab closed. This stream lives exactly as long as the
+// page does, and the server shuts down a few seconds after the last one drops.
+// A stream rather than a polling timer on purpose: background tabs throttle
+// timers to a crawl, but an open connection stays open.
+try { state.alive = new EventSource('/api/alive'); }
+catch (_) { /* no EventSource: the server falls back to its own idle timeout */ }
 
 ui.go('decks');
 ui.checkUpdate(false);

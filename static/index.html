@@ -28,6 +28,9 @@
     </nav>
 
     <div class="sidebar-foot" id="footStats"></div>
+
+    <button class="version-line" id="versionLine" title="Check for a newer build"
+            onclick="ui.checkUpdate(true)">v—</button>
   </aside>
 
   <main class="main">
@@ -249,7 +252,7 @@
       <div class="head">
         <div>
           <h2>Settings</h2>
-          <div class="note">Optional: wire up a local model so Deck Lab can answer in-app.</div>
+          <div class="note">Where your data lives, and an optional local model for Deck Lab.</div>
         </div>
       </div>
 
@@ -268,6 +271,35 @@
           <input type="text" id="setModel" placeholder="llama3.1">
         </label>
         <button class="btn primary" onclick="ui.saveSettings()">Save settings</button>
+      </div>
+
+      <div class="panel mt" style="max-width:600px">
+        <div class="eyebrow">Data location</div>
+        <p class="small muted mb">
+          Everything you own, every deck, and every Deck Lab note sits in one SQLite
+          file. Point it at a synced folder to carry it between machines, or at a
+          drive with more room.
+        </p>
+        <div class="path-box">
+          <code id="dataPath">Loading...</code>
+          <span class="small faint" id="dataSize"></span>
+        </div>
+        <div id="dataNote" class="small warn mb hidden"></div>
+        <div class="row mb">
+          <button class="btn small" onclick="ui.openDataFolder()">Open folder</button>
+          <button class="btn small ghost" id="dataDefaultBtn"
+                  onclick="ui.useDefaultData()">Reset to default</button>
+        </div>
+        <label class="field">
+          <span>Move to folder</span>
+          <input type="text" id="setDataDir" spellcheck="false"
+                 placeholder="C:/Users/you/OneDrive/DeckManager">
+        </label>
+        <button class="btn primary" id="dataMoveBtn" onclick="ui.moveData()">Move data here</button>
+        <p class="small faint mt">
+          The database is copied first and only removed once the copy lands. A
+          database already in that folder is used as-is, never overwritten.
+        </p>
       </div>
 
       <div class="panel mt" style="max-width:600px">

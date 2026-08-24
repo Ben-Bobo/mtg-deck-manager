@@ -1,12 +1,14 @@
 """Local web server for the MTG collection and deck manager."""
 
+import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -1032,6 +1034,81 @@ def version(force: bool = False):
     return updates.check(force=force)
 
 
+# ------------------------------------------------------------------ presence
+
+# The bundled app is a server; the browser is only a client, so closing the tab
+# leaves the exe running with nobody to serve. Every open page holds this stream
+# for its whole life, which turns "the tab went away" into something the server
+# can actually see. main.py watches the count and shuts down when it stays at
+# zero; running from source nothing watches, so nothing closes.
+presence = {"clients": 0, "seen": False, "empty_since": time.monotonic()}
+
+BEAT_SECONDS = 5
+
+
+@app.get("/api/alive")
+async def alive(request: Request):
+    async def stream():
+        presence["clients"] += 1
+        presence["seen"] = True
+        try:
+            while True:
+                # A comment frame: EventSource ignores it, but writing keeps
+                # the connection warm and gives us a cancellation point.
+                yield b": beat\n\n"
+                await asyncio.sleep(BEAT_SECONDS)
+        finally:
+            presence["clients"] -= 1
+            if presence["clients"] <= 0:
+                presence["empty_since"] = time.monotonic()
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
+    )
+
+
+# ------------------------------------------------------------------- storage
+
+def storage_info():
+    db_file = db.db_path()
+    current = paths.data_dir()
+    return {
+        "path": str(current),
+        "default_path": str(paths.default_data_dir()),
+        "is_default": current == paths.default_data_dir(),
+        "db_bytes": db_file.stat().st_size if db_file.exists() else 0,
+        "locked": paths.env_override() is not None,
+        "note": paths.note(),
+        "version": paths.VERSION,
+    }
+
+
+@app.get("/api/storage")
+def get_storage():
+    return storage_info()
+
+
+@app.post("/api/storage")
+def set_storage(payload: dict):
+    """Move the data folder. DECKMANAGER_DATA, if set, is the last word."""
+    if paths.env_override() is not None:
+        raise HTTPException(400, "DECKMANAGER_DATA is set, so the folder is fixed.")
+    try:
+        result = db.relocate(payload.get("path", ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {**storage_info(), **result}
+
+
+@app.post("/api/storage/open")
+def open_storage():
+    if not paths.reveal(paths.data_dir()):
+        raise HTTPException(400, "Couldn't open a file manager from here.")
+    return {"ok": True}
+
+
 @app.get("/api/settings")
 def get_settings():
     return {r["key"]: r["value"] for r in db.query("SELECT key, value FROM settings")}
@@ -1065,6 +1142,9 @@ def overall_stats():
            FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id"""
     )
     return {
+        # The sidebar shows the version, and this is the one call it already
+        # makes on every view -- cheaper than another round trip for a string.
+        "version": paths.VERSION,
         "printings": totals["printings"] or 0,
         "copies": totals["copies"] or 0,
         "decks": db.query_one("SELECT COUNT(*) AS n FROM decks")["n"],

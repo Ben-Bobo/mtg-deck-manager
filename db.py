@@ -1,13 +1,21 @@
 """SQLite storage for the collection, decks, and cached Scryfall card data."""
 
 import json
+import shutil
 import sqlite3
 import threading
+from pathlib import Path
 
 import paths
 
-DB_PATH = paths.data_dir() / "collection.db"
+DB_NAME = "collection.db"
 _local = threading.local()
+
+# Every live connection, so moving the data folder can close them all.
+# check_same_thread=False is only there to allow that cross-thread close --
+# each connection is still used solely by the thread that opened it.
+_conns = []
+_conns_lock = threading.Lock()
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -113,15 +121,96 @@ CREATE TABLE IF NOT EXISTS import_log (
 """
 
 
+def db_path() -> Path:
+    """Looked up each time rather than cached, so a folder move takes effect
+    without restarting the app."""
+    return paths.data_dir() / DB_NAME
+
+
 def get_conn():
-    """One connection per thread, with dict-like rows."""
-    if not hasattr(_local, "conn"):
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(DB_PATH, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        _local.conn = conn
-    return _local.conn
+    """One connection per thread, with dict-like rows. A connection opened
+    against a previous data folder is dropped and replaced."""
+    path = db_path()
+    conn = getattr(_local, "conn", None)
+    if conn is not None and getattr(_local, "path", None) == path:
+        return conn
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    with _conns_lock:
+        _conns.append(conn)
+    _local.conn, _local.path = conn, path
+    return conn
+
+
+def close_all():
+    """Drop every open connection so the database file can be moved. Threads
+    still holding one notice the path changed and reconnect on their next use."""
+    with _conns_lock:
+        for conn in _conns:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+        _conns.clear()
+    _local.__dict__.pop("conn", None)
+    _local.__dict__.pop("path", None)
+
+
+def relocate(new_dir):
+    """Move the database to another folder and keep serving from there.
+
+    Everything is copied before anything is deleted, so a failure part-way
+    leaves the original untouched. A database already sitting in the target is
+    adopted rather than overwritten -- that's the "point a second machine at
+    the same synced folder" case, and clobbering it would lose real decks.
+    """
+    target = Path(str(new_dir).strip()).expanduser()
+    if not str(target).strip() or str(target) == ".":
+        raise ValueError("Give me a folder to move the data to.")
+    if not target.is_absolute():
+        raise ValueError("Use a full path, starting with a drive letter.")
+
+    source = db_path()
+    if target.resolve() == source.parent.resolve():
+        return {"path": str(source.parent), "moved": False, "adopted": False}
+    if not paths.usable(target):
+        raise ValueError(f"Can't write to {target}.")
+
+    close_all()
+    dest = target / DB_NAME
+    adopted = dest.exists()
+    moved = False
+
+    if source.exists() and not adopted:
+        copied = []
+        try:
+            # The -wal and -shm files are normally gone after a clean close;
+            # copying them when present keeps an unclean shutdown recoverable.
+            for suffix in ("", "-wal", "-shm"):
+                src = source.with_name(DB_NAME + suffix)
+                if src.exists():
+                    shutil.copy2(src, target / (DB_NAME + suffix))
+                    copied.append(src)
+        except OSError as exc:
+            for src in copied:
+                (target / src.name).unlink(missing_ok=True)
+            init_db()  # carry on where we were
+            raise ValueError(f"Couldn't copy the database there: {exc}")
+
+        for src in copied:
+            try:
+                src.unlink()
+            except OSError:
+                pass  # a leftover copy is untidy, not broken
+
+        moved = True
+
+    paths.set_data_dir(target)
+    init_db()
+    return {"path": str(target), "moved": moved, "adopted": adopted}
 
 
 def init_db():
