@@ -66,6 +66,13 @@ function spineStyle(identity) {
   return `background:linear-gradient(180deg, ${stops})`;
 }
 
+// Double-faced cards are stored with both faces joined by " // " -- a 30-char
+// mana cost or a 66-char type line. The narrow columns show the front face and
+// keep the whole string in the tooltip.
+function front(text) {
+  return String(text ?? '').split(' // ')[0];
+}
+
 function debounce(fn, ms) {
   let t;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
@@ -236,9 +243,9 @@ const ui = {
       <i class="spine" style="${spineStyle(c.color_identity)}"></i>
       <span class="qty">${c.quantity}×</span>
       <span class="name">${esc(c.name)}</span>
-      <span class="type">${esc(c.type_line || '—')}</span>
+      <span class="type" title="${esc(c.type_line || '')}">${esc(front(c.type_line) || '—')}</span>
       <span class="chips">${cmdr}${shortfall}${elsewhere}</span>
-      <span class="cost mono">${esc(c.mana_cost || '')}</span>
+      <span class="cost mono" title="${esc(c.mana_cost || '')}">${esc(front(c.mana_cost))}</span>
       <span class="actions" onclick="event.stopPropagation()">
         <button title="Make commander" onclick="ui.setCommander('${c.scryfall_id}')">★</button>
         <button title="Add a copy" onclick="ui.bump('${c.scryfall_id}', 1)">+</button>
@@ -628,14 +635,19 @@ Deck
       const r = await api(`/api/decks/${state.deck.id}/bulk`, {
         method: 'POST', body: JSON.stringify({ text, replace }),
       });
+      // A line can carry several copies ("6 Forest"), so lines and cards differ.
+      const summary = r.cards === r.total_cards
+        ? `${r.cards} cards added, from all ${r.total} lines`
+        : `${r.cards} of ${r.total_cards} cards added `
+          + `(${r.added.length} of ${r.total} lines)`;
       host.innerHTML = `
         <div class="change-row add"><span class="op">+</span>
-          <span class="nm">${r.added.length} of ${r.total} lines added</span></div>
+          <span class="nm">${summary}</span></div>
         ${r.skipped.length ? `<div class="section-head"><h4>Skipped</h4>
           <span class="n">${r.skipped.length}</span></div>
           ${r.skipped.map((s) => `<div class="change-row">
             <span class="nm small">${esc(s)}</span></div>`).join('')}` : ''}`;
-      toast(`Added ${r.added.length} of ${r.total} lines`);
+      toast(`Added ${r.cards} cards`);
       const id = state.deck.id;
       await this.openDeck(id);
       // openDeck swaps the view, so bring the results back into focus.
@@ -679,6 +691,82 @@ Deck
     URL.revokeObjectURL(a.href);
   },
 
+  // ------------------------------------------------------- buy what's missing
+
+  async buyMissing(includeBasics) {
+    const basics = !!includeBasics;
+    let r;
+    try {
+      r = await api(`/api/decks/${state.deck.id}/missing?include_basics=${basics}`);
+    } catch (e) { return toast(e.message, true); }
+
+    const basicsToggle = `<label class="row small faint mt">
+      <input type="checkbox" style="width:auto" ${basics ? 'checked' : ''}
+             onchange="ui.buyMissing(this.checked)"> Include basic lands</label>`;
+
+    if (!r.missing.length) {
+      this.modal(`<h3>Nothing to buy</h3>
+        <p class="small muted">Every card in this deck is covered by copies you own
+        that no other deck has claimed.</p>${basicsToggle}`);
+      return;
+    }
+
+    const group = (reason, label, note) => {
+      const rows = r.missing.filter((c) => c.reason === reason);
+      if (!rows.length) return '';
+      return `<div class="section-head"><h4>${label}</h4>
+          <span class="n">${rows.reduce((a, c) => a + c.need, 0)}</span></div>
+        <div class="faint small mb">${note}</div>
+        ${rows.map((c) => {
+          const each = Number(c.price_usd) || 0;
+          return `<div class="rank-row">
+            <span class="n">${c.need}×</span>
+            <span class="nm">${esc(front(c.name))}
+              ${c.is_commander ? '<span class="chip cmdr">commander</span>' : ''}
+              ${reason === 'in another deck'
+                ? `<span class="faint small">own ${c.owned}, ${c.committed_elsewhere} committed</span>`
+                : ''}</span>
+            <span class="amt">${each ? `$${(each * c.need).toFixed(2)}` : '—'}</span>
+          </div>`;
+        }).join('')}`;
+    };
+
+    this.modal(`
+      <h3>Buy missing cards</h3>
+      <p class="small muted mb">${r.cards} card(s) across ${r.distinct} name(s) ·
+         about <b class="gold">$${r.est_price.toLocaleString()}</b> at cached prices.</p>
+
+      ${group('not owned', 'Not in your collection',
+              'No copy of these in your collection.')}
+      ${group('in another deck', 'Already sleeved elsewhere',
+              'You own these, but every copy is committed to another deck.')}
+
+      ${r.skipped_basics ? `<div class="faint small mt">
+        ${r.skipped_basics} basic land(s) hidden.</div>` : ''}
+      ${basicsToggle}
+
+      <div class="eyebrow mt">Cart list</div>
+      <textarea id="cartText" rows="6" readonly>${esc(r.cart_text)}</textarea>
+      <div class="row mt">
+        <button class="btn" onclick="ui.copyCart()">Copy list</button>
+        <a class="btn primary" style="text-decoration:none" target="_blank" rel="noopener"
+           href="${esc(r.tcg_url)}">Open TCGplayer Mass Entry</a>
+      </div>
+      <div class="faint small mt">The link pre-fills TCGplayer's Mass Entry box.
+        If it comes up empty, paste the copied list in instead.</div>`);
+  },
+
+  async copyCart() {
+    const box = document.getElementById('cartText');
+    try {
+      await navigator.clipboard.writeText(box.value);
+      toast('Cart list copied');
+    } catch (_) {
+      box.select();
+      toast('Press Ctrl+C to copy');
+    }
+  },
+
   labFromDeck() {
     this.go('lab');
     setTimeout(() => { document.getElementById('labDeck').value = state.deck.id; }, 120);
@@ -720,9 +808,9 @@ Deck
         <i class="spine" style="${spineStyle(c.color_identity)}"></i>
         <span class="qty">${c.owned}×</span>
         <span class="name">${esc(c.name)}</span>
-        <span class="type">${esc(c.type_line || (c.enriched ? '—' : 'looking up…'))}</span>
+        <span class="type" title="${esc(c.type_line || '')}">${esc(front(c.type_line) || (c.enriched ? '—' : 'looking up…'))}</span>
         <span class="chips">${over}${chips}</span>
-        <span class="cost mono">${esc(c.mana_cost || '')}</span>
+        <span class="cost mono" title="${esc(c.mana_cost || '')}">${esc(front(c.mana_cost))}</span>
       </div>`;
     }).join('');
 

@@ -3,6 +3,7 @@
 import json
 import re
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse, PlainTextResponse
@@ -490,6 +491,7 @@ def bulk_add(deck_id: int, payload: BulkIn):
         db.execute("DELETE FROM deck_cards WHERE deck_id = ?", (deck_id,))
 
     added, skipped = [], []
+    cards_added = 0
     for qty, name, is_commander in entries:
         try:
             result = add_card(
@@ -497,10 +499,20 @@ def bulk_add(deck_id: int, payload: BulkIn):
                 CardIn(name=name, quantity=qty, is_commander=is_commander),
             )
             added.append(f"{qty}x {result['name']}")
+            cards_added += qty
         except HTTPException as exc:
             skipped.append(f"{name}: {exc.detail}")
 
-    return {"added": added, "skipped": skipped, "total": len(entries)}
+    # Lines and cards differ whenever a line carries a count ("6 Forest"), so
+    # report both -- "88 of 88 lines" reads like a shortfall next to a 100-card
+    # deck when nothing was actually missed.
+    return {
+        "added": added,
+        "skipped": skipped,
+        "total": len(entries),
+        "cards": cards_added,
+        "total_cards": sum(qty for qty, _, _ in entries),
+    }
 
 
 @app.get("/api/collection/stats")
@@ -777,6 +789,116 @@ def export_deck(deck_id: int):
         lines.append("Deck")
     lines += [f"{c['quantity']} {c['name']}" for c in cards if not c["is_commander"]]
     return "\n".join(lines)
+
+
+def _front(text):
+    """Double-faced cards are stored as "Front // Back"; stores list the front."""
+    return (text or "").split(" // ")[0].strip()
+
+
+@app.get("/api/decks/{deck_id}/missing")
+def deck_missing(deck_id: int, include_basics: bool = False):
+    """What this deck still needs, counting copies sleeved into other decks.
+
+    A card is "missing" when the copies you own aren't enough to cover this
+    deck once every other deck has taken its share -- so a staple sitting in
+    another deck shows up here as needing a second physical copy, which is the
+    thing you'd actually have to buy.
+
+    Ownership is matched by card name, not printing: any printing of a card is
+    playable, and the deck may point at a printing you don't happen to own.
+    """
+    if not db.query_one("SELECT 1 FROM decks WHERE id = ?", (deck_id,)):
+        raise HTTPException(404, "No deck with that id.")
+
+    wanted = db.query(
+        """SELECT COALESCE(c.name, dc.name) AS name,
+                  SUM(dc.quantity) AS want,
+                  MAX(c.type_line) AS type_line,
+                  MAX(c.set_code) AS set_code,
+                  MAX(c.price_usd) AS price_usd,
+                  MAX(c.image_small) AS image_small,
+                  MAX(dc.is_commander) AS is_commander
+           FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+           WHERE dc.deck_id = ?
+           GROUP BY COALESCE(c.name, dc.name) COLLATE NOCASE""",
+        (deck_id,),
+    )
+
+    owned = {
+        r["name"].lower(): r["n"] or 0
+        for r in db.query(
+            """SELECT c.name, SUM(ci.quantity) AS n
+               FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id
+               GROUP BY c.name COLLATE NOCASE"""
+        )
+    }
+    elsewhere = {
+        r["name"].lower(): r["n"] or 0
+        for r in db.query(
+            """SELECT COALESCE(c.name, dc.name) AS name, SUM(dc.quantity) AS n
+               FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+               WHERE dc.deck_id != ?
+               GROUP BY COALESCE(c.name, dc.name) COLLATE NOCASE""",
+            (deck_id,),
+        )
+    }
+
+    missing, total_price, skipped_basics = [], 0.0, 0
+    for row in wanted:
+        key = (row["name"] or "").lower()
+        have = owned.get(key, 0)
+        claimed = elsewhere.get(key, 0)
+        free = max(0, have - claimed)
+        need = max(0, (row["want"] or 0) - free)
+        if not need:
+            continue
+
+        is_basic = (row["type_line"] or "").startswith("Basic Land")
+        if is_basic and not include_basics:
+            skipped_basics += need
+            continue
+
+        try:
+            price = float(row["price_usd"] or 0)
+        except (TypeError, ValueError):
+            price = 0.0
+        total_price += price * need
+
+        missing.append({
+            "name": row["name"],
+            "buy_name": _front(row["name"]),
+            "need": need,
+            "want": row["want"],
+            "owned": have,
+            "committed_elsewhere": claimed,
+            # Why it's on the list: never owned, or owned but already spoken for.
+            "reason": "in another deck" if have and claimed else "not owned",
+            "type_line": row["type_line"],
+            "set_code": row["set_code"],
+            "price_usd": row["price_usd"],
+            "image_small": row["image_small"],
+            "is_commander": bool(row["is_commander"]),
+            "is_basic": is_basic,
+        })
+
+    missing.sort(key=lambda c: (c["reason"] != "not owned", c["name"].lower()))
+    cart = "\n".join(f"{c['need']} {c['buy_name']}" for c in missing)
+
+    return {
+        "deck_id": deck_id,
+        "missing": missing,
+        "cards": sum(c["need"] for c in missing),
+        "distinct": len(missing),
+        "est_price": round(total_price, 2),
+        "skipped_basics": skipped_basics,
+        "cart_text": cart,
+        # TCGplayer's Mass Entry accepts "qty Name" entries separated by "||".
+        "tcg_url": (
+            "https://www.tcgplayer.com/massentry?productline=Magic&c="
+            + quote("||".join(f"{c['need']} {c['buy_name']}" for c in missing))
+        ) if missing else "",
+    }
 
 
 # ------------------------------------------------------------------ deck lab
