@@ -5,9 +5,10 @@ and the relevant parts of your collection, you paste it into Claude, then paste
 the reply back here. Suggested swaps are parsed into changes you can apply.
 
 With a key in Settings the app makes the call itself and fills the reply box in,
-so the parsing step is the only thing left. Two routes exist: chat_claude() talks
-to the Anthropic API, and chat_local() talks to any OpenAI-compatible server --
-a local one (Ollama, LM Studio, llama.cpp) or a hosted service with a key.
+so the parsing step is the only thing left. Three routes exist: chat_claude()
+talks to the Anthropic API, chat_gemini() to Google's, and chat_local() to any
+OpenAI-compatible server -- a local one (Ollama, LM Studio, llama.cpp) or a
+hosted service with a key.
 """
 
 import re
@@ -16,6 +17,8 @@ import anthropic
 import httpx
 
 import db
+import roles
+import rules
 
 BASICS = {"Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"}
 
@@ -81,18 +84,6 @@ def _goal(fmt, total):
     )
 
 
-def _color_identity_of(deck_id):
-    rows = db.query(
-        """SELECT c.color_identity FROM deck_cards dc
-           JOIN cards c ON c.scryfall_id = dc.scryfall_id
-           WHERE dc.deck_id = ? AND dc.is_commander = 1""",
-        (deck_id,),
-    )
-    if not rows:
-        return []
-    return db.jload(rows[0]["color_identity"], [])
-
-
 def build_prompt(deck_id, question, include_collection=True,
                  collection_limit=LEGAL_LIMIT, include_offcolor=True):
     deck = db.query_one("SELECT * FROM decks WHERE id = ?", (deck_id,))
@@ -100,7 +91,7 @@ def build_prompt(deck_id, question, include_collection=True,
         return None
 
     cards = db.query(
-        """SELECT dc.quantity, dc.name, dc.is_commander,
+        """SELECT dc.quantity, dc.name, dc.is_commander, dc.category,
                   c.type_line, c.mana_cost, c.cmc, c.oracle_text, c.color_identity
            FROM deck_cards dc
            LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
@@ -109,10 +100,15 @@ def build_prompt(deck_id, question, include_collection=True,
         (deck_id,),
     )
 
+    # Candidates on the maybeboard aren't in the deck: listing them as if they
+    # were would throw off the card count and the goal built from it.
+    maybe = [c for c in cards if (c["category"] or "") == "maybe"]
+    cards = [c for c in cards if (c["category"] or "") != "maybe"]
+
     lines = [INSTRUCTIONS, "", f"## DECK: {deck['name']}", f"Format: {deck['format']}"]
 
-    commander = next((c for c in cards if c["is_commander"]), None)
-    if commander:
+    leaders = [c for c in cards if c["is_commander"]]
+    for commander in leaders:
         lines.append(f"Commander: {commander['name']}")
         if commander.get("oracle_text"):
             lines.append(f"  {commander['oracle_text'].replace(chr(10), ' / ')}")
@@ -124,6 +120,10 @@ def build_prompt(deck_id, question, include_collection=True,
     goal = _goal(deck["format"], total)
     if goal:
         lines.append(f"Goal: {goal}")
+
+    counts = ", ".join(f"{r['label'].lower()} {r['n']} (aim for about {r['target']})"
+                       for r in roles.tally(cards))
+    lines.append(f"Rough role counts, estimated from card text: {counts}")
 
     lines += ["", f"### Decklist ({total} cards)"]
 
@@ -139,9 +139,13 @@ def build_prompt(deck_id, question, include_collection=True,
         lines.append("(No cards yet besides the commander — build the deck out from "
                      "the collection below.)")
 
+    if maybe:
+        lines += ["", "### Maybeboard (being considered, NOT in the deck)"]
+        lines += [f"{c['quantity']}x {c['name']}" for c in maybe]
+
     if include_collection:
-        identity = set(_color_identity_of(deck_id))
-        in_deck = {c["name"] for c in cards}
+        identity = set(rules.identity_of(rules.commanders(deck_id)))
+        in_deck = {c["name"] for c in cards + maybe}
 
         pool = db.query(
             """SELECT c.name, c.type_line, c.mana_cost, c.oracle_text,
@@ -281,6 +285,63 @@ def chat_local(prompt, endpoint, model, api_key=None):
         resp.raise_for_status()
         data = resp.json()
         return data["choices"][0]["message"]["content"]
+
+
+# ------------------------------------------------------------------ gemini
+
+# On Google's free tier as well as the paid one, so a key with no billing set up
+# works out of the box.
+DEFAULT_GEMINI_MODEL = "gemini-helium"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+
+def _gemini_detail(resp):
+    """Google's own explanation of an error, which can arrive wrapped in a list."""
+    try:
+        body = resp.json()
+        if isinstance(body, list):
+            body = body[0]
+        return body["error"]["message"]
+    except (ValueError, LookupError, TypeError):
+        return resp.reason_phrase or "no details given"
+
+
+def chat_gemini(prompt, api_key, model=None):
+    """Send the prompt to Gemini through its OpenAI-compatible endpoint."""
+    try:
+        resp = httpx.post(
+            GEMINI_URL,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={
+                "model": (model or "").strip() or DEFAULT_GEMINI_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+            },
+            timeout=300,
+        )
+    except httpx.TimeoutException:
+        raise ChatError("Gemini took too long to answer. Try again.") from None
+    except httpx.TransportError:
+        raise ChatError("Couldn't reach Gemini. Check your connection.") from None
+
+    if resp.status_code == 429:
+        # Keep Google's text: it says which limit was hit, and a per-minute cap
+        # and a used-up daily quota call for very different waits.
+        raise ChatError(f"Gemini rate or quota limit reached: {_gemini_detail(resp)}")
+    if not resp.is_success:
+        raise ChatError(f"Gemini returned {resp.status_code}: {_gemini_detail(resp)}")
+
+    choice = (resp.json().get("choices") or [{}])[0]
+    text = ((choice.get("message") or {}).get("content") or "").strip()
+    reason = choice.get("finish_reason")
+
+    if not text:
+        raise ChatError(f"Gemini sent back an empty reply ({reason or 'no reason given'}).")
+    if reason == "length":
+        text += (
+            "\n\n[Gemini hit its reply limit, so this is cut off. Ask for a "
+            "shorter answer, or fewer changes at a time.]"
+        )
+    return text
 
 
 # ------------------------------------------------------------------ claude

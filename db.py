@@ -133,7 +133,81 @@ CREATE TABLE IF NOT EXISTS import_log (
     decks_found INTEGER,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Counts changed by hand, so a re-import can put them back. See importer.py.
+CREATE TABLE IF NOT EXISTS collection_edits (
+    scryfall_id     TEXT NOT NULL,
+    foil            TEXT NOT NULL,
+    condition       TEXT NOT NULL,
+    language        TEXT NOT NULL,
+    binder_name     TEXT NOT NULL,
+    name            TEXT,
+    set_code        TEXT,
+    collector_number TEXT,
+    purchase_price  REAL,
+    added           TEXT,
+    base_qty        INTEGER NOT NULL,   -- what the last imported file said
+    qty             INTEGER NOT NULL,   -- what the player says
+    PRIMARY KEY (scryfall_id, foil, condition, language, binder_name)
+);
+
+-- The player's own answer for what a card does. JSON array; see roles.py.
+CREATE TABLE IF NOT EXISTS card_roles (
+    name  TEXT PRIMARY KEY,
+    roles TEXT NOT NULL
+);
+
+-- Wanted cards that aren't in any deck. What decks are short of is computed.
+CREATE TABLE IF NOT EXISTS wishlist (
+    name        TEXT PRIMARY KEY COLLATE NOCASE,
+    scryfall_id TEXT,
+    quantity    INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+-- One row per printing per day its price moved, not one per refresh.
+CREATE TABLE IF NOT EXISTS price_history (
+    scryfall_id TEXT NOT NULL,
+    day         TEXT NOT NULL,
+    usd         TEXT,
+    usd_foil    TEXT,
+    usd_etched  TEXT,
+    PRIMARY KEY (scryfall_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS value_history (
+    day    TEXT PRIMARY KEY,
+    value  REAL NOT NULL,
+    copies INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS games (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    deck_id    INTEGER NOT NULL,
+    played_on  TEXT NOT NULL,
+    result     TEXT NOT NULL,          -- 'win' | 'loss' | 'draw'
+    opponents  TEXT DEFAULT '',
+    notes      TEXT DEFAULT '',
+    FOREIGN KEY (deck_id) REFERENCES decks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_games_deck ON games(deck_id, played_on DESC);
 """
+
+# Price of one owned copy (tables ci and c), by its finish. A finish Scryfall
+# has no price for borrows the nearest one: foil-only printings have no regular
+# price at all, and counting them as free is further off than either guess.
+COPY_PRICE = """CAST(CASE LOWER(COALESCE(ci.foil, 'normal'))
+    WHEN 'foil' THEN COALESCE(c.price_usd_foil, c.price_usd_etched, c.price_usd)
+    WHEN 'etched' THEN COALESCE(c.price_usd_etched, c.price_usd_foil, c.price_usd)
+    ELSE COALESCE(c.price_usd, c.price_usd_foil, c.price_usd_etched) END AS REAL)"""
+
+# Price of a printing (table c) when no particular copy is meant.
+CARD_PRICE = "CAST(COALESCE(c.price_usd, c.price_usd_foil, c.price_usd_etched) AS REAL)"
+
+# A card in a deck: the cheapest finish you own of it, else the printing's price.
+DECK_PRICE = f"""COALESCE((SELECT MIN({COPY_PRICE}) FROM collection_items ci
+    WHERE ci.scryfall_id = c.scryfall_id), {CARD_PRICE})"""
 
 
 def db_path() -> Path:
@@ -234,7 +308,8 @@ def relocate(new_dir):
 # first. Adding a column is the only migration shape this app needs: it never
 # drops or retypes one, which is what would require rebuilding a table.
 NEW_COLUMNS = {
-    "cards": [("fetched_at", "TEXT")],
+    "cards": [("fetched_at", "TEXT"), ("price_usd_foil", "TEXT"),
+              ("price_usd_etched", "TEXT")],
 }
 
 
@@ -267,6 +342,27 @@ def execute(sql, params=()):
     cur = conn.execute(sql, params)
     conn.commit()
     return cur
+
+
+def collection_value():
+    row = query_one(
+        f"""SELECT SUM({COPY_PRICE} * ci.quantity) AS value, SUM(ci.quantity) AS copies
+            FROM collection_items ci LEFT JOIN cards c ON c.scryfall_id = ci.scryfall_id"""
+    )
+    return round(row["value"] or 0, 2), row["copies"] or 0
+
+
+def record_value():
+    """Note what the collection is worth today. The day's last call wins."""
+    value, copies = collection_value()
+    if copies:
+        execute(
+            """INSERT INTO value_history (day, value, copies)
+               VALUES (date('now', 'localtime'), ?, ?)
+               ON CONFLICT(day) DO UPDATE SET value = excluded.value,
+                                              copies = excluded.copies""",
+            (value, copies),
+        )
 
 
 def get_setting(key, default=None):

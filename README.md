@@ -4,12 +4,13 @@
 [![release](https://img.shields.io/github/v/release/Ben-Bobo/mtg-deck-manager?display_name=tag)](https://github.com/Ben-Bobo/mtg-deck-manager/releases/latest)
 [![downloads](https://img.shields.io/github/downloads/Ben-Bobo/mtg-deck-manager/total)](https://github.com/Ben-Bobo/mtg-deck-manager/releases)
 
-A local web app for a Magic: The Gathering collection. Import ManaBox CSV
-exports, keep editable decklists, see which cards are committed where, and work
+A local web app for a Magic: The Gathering collection. Import ManaBox, Moxfield
+or Archidekt exports, keep editable decklists, see which cards are committed where, and work
 through deck ideas with Claude.
 
 Everything runs on your own machine. The only outbound calls are to Scryfall for
-card details, to GitHub to check for updates, and — if you add an API key — to
+card details, to GitHub to check for updates, to Commander Spellbook when you ask
+a deck for its combos (card names only), and — if you add an API key — to
 whichever model you point the Deck Lab at.
 
 ## For anyone who just wants to use it
@@ -49,8 +50,17 @@ Then open <http://localhost:8000>.
 
 **Import** — Re-import as often as you like. ManaBox exports the whole
 collection each time, so each import replaces the previous snapshot rather than
-stacking duplicates. Binders marked as decks become decks. Decks you build in
-the app are never touched by an import.
+stacking duplicates. Binders marked as decks become decks, and keep the
+commanders and maybeboard you set. Decks you build in the app are never touched
+by an import.
+
+Moxfield and Archidekt CSVs and plain card lists work too. Those might be a
+collection or a decklist, so the app asks whether to add the cards, replace the
+collection, or make a deck.
+
+Counts you change in the app survive a re-import, as long as the new file still
+has the count it had before. If the file has moved on, the file wins, and the
+import says which cards that applied to.
 
 **Decks** — Each deck tile carries its commander's illustration behind the
 title. Search and sort the grid by name, size, or when a deck last changed.
@@ -58,6 +68,18 @@ Inside, cards are grouped by type, with mana curve, colour breakdown, and
 total value. Hovering a row exposes controls to set the commander or change counts.
 Flags warn when a card sits in another decklist too, or when you have committed
 more copies than you own. **Paste a list** loads a whole decklist at once.
+
+**Legality** checks deck size, banned cards, copy limits, colour identity, and
+whether two commanders can be paired: partners, Backgrounds, Doctor's companions
+and the rest. Star a second legal partner and it joins the first.
+
+**Roles** counts lands, ramp, draw, removal and board wipes against rough
+targets. It reads card text by pattern, so it will misjudge some cards; open a
+card to correct it, and the correction applies in every deck.
+
+**Record** logs wins and losses per deck. **Combos** asks
+[Commander Spellbook](https://commanderspellbook.com) which combos the deck has
+and which are one card away, listing cards you already own first.
 
 **Sample hand** shuffles the deck and deals seven, with mulligans and extra
 draws. The commander stays in the command zone rather than being shuffled in.
@@ -74,15 +96,21 @@ legality check, export, buy list, and from the copies you've committed — so a
 maybeboard card still reads as free in the Collection.
 
 **Collection** — Every card with its deck assignments. Filter by colour, type,
-deck, or "not in a deck" to find what is idle.
+deck, or "not in a deck" to find what is idle. **Add cards** picks an exact
+printing and finish, and opening a card lets you change how many you own.
+
+**Wishlist** — What all your decks together are short of, plus any cards you add,
+with a total and a TCGplayer link. **Got it** moves a card into the collection.
 
 **Stats** — Totals and value, colour and type distribution, mana curve, rarity,
 top sets, most valuable cards, deepest duplicates, and how much value is sitting
-in no deck at all.
+in no deck at all. Foil and etched copies are valued at their own prices. The
+collection's value is recorded each day you open Stats, along with the biggest
+price moves of the last 90 days.
 
 Prices are cached when a card is first looked up, so the totals say when they
 were last pulled. **Refresh prices** re-asks Scryfall for every cached card and
-updates only the price — a full re-enrich would rewrite oracle text, images, and
+updates only the price and ban-list status — a full re-enrich would rewrite oracle text, images, and
 legalities for thousands of cards to get the same numbers.
 
 **Deck Lab** — Builds a prompt containing a deck plus the relevant parts of the
@@ -97,6 +125,12 @@ the call itself, filling in the reply and the suggested changes:
   [console.anthropic.com](https://console.anthropic.com/settings/keys) enables
   **Ask Claude** in the Deck Lab toolbar. It defaults to `claude-opus-5`; the
   model box overrides that. Calls are billed to your own Anthropic account.
+- **Gemini API key** — a key from
+  [aistudio.google.com](https://aistudio.google.com/apikey) enables **Ask
+  Gemini**. It defaults to `gemini-helium`, which Google includes in its free
+  tier (rate-limited, and Google may use free-tier prompts to improve its
+  products). Not every Gemini model has a free tier, so check before changing
+  the model box.
 - **Local or OpenAI-compatible endpoint** — Ollama, LM Studio, or llama.cpp on
   your own machine need no key. A hosted OpenAI-compatible service works through
   the same fields with a key added.
@@ -173,7 +207,10 @@ URLs at the top of this file.
 | `db.py` | SQLite schema, migrations, and queries |
 | `paths.py` | Version, and where files live when frozen |
 | `updates.py` | GitHub release check |
-| `importer.py` | ManaBox CSV parsing |
+| `importer.py` | Reading card files and lists, and merging re-imports |
+| `rules.py` | Commanders and deck legality |
+| `roles.py` | Working out what each card does |
+| `combos.py` | Commander Spellbook lookups |
 | `scryfall.py` | Card data fetching and caching |
 | `lab.py` | Deck Lab prompts and suggestion parsing |
 | `static/` | The web interface |

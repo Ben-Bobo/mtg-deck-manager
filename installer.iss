@@ -23,6 +23,7 @@ DefaultDirName={autopf}\DeckManager
 DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+SetupIconFile=static\icon.ico
 UninstallDisplayIcon={app}\DeckManager.exe
 ; The app has no window of its own to close, so an update has to end it.
 CloseApplications=force

@@ -62,8 +62,36 @@ def _get(client, path, params, retries=3):
     return resp
 
 
+def _prices(card):
+    prices = card.get("prices") or {}
+    return prices.get("usd"), prices.get("usd_foil"), prices.get("usd_etched")
+
+
+def _remember_price(card):
+    """Log a printing's price if it moved, before the old one is overwritten."""
+    old = db.query_one(
+        """SELECT price_usd, price_usd_foil, price_usd_etched, date(fetched_at) AS day
+           FROM cards WHERE scryfall_id = ? AND enriched = 1""", (card.get("id"),))
+    new = _prices(card)
+    if not old or not old["day"]:
+        return
+    before = (old["price_usd"], old["price_usd_foil"], old["price_usd_etched"])
+    # A price we never had before isn't a change: foil prices were added later,
+    # and logging their arrival would bury the real moves.
+    if all(b is None or b == n for b, n in zip(before, new)):
+        return
+    # The first change also needs its starting point on record.
+    if not db.query_one("SELECT 1 FROM price_history WHERE scryfall_id = ?",
+                        (card["id"],)):
+        db.execute("INSERT INTO price_history VALUES (?,?,?,?,?)",
+                   (card["id"], old["day"], *before))
+    db.execute("INSERT OR REPLACE INTO price_history VALUES (?,?,?,?,?)",
+               (card["id"], _now()[:10], *new))
+
+
 def _store(card):
     """Write one Scryfall card object into the cards table."""
+    _remember_price(card)
     images = card.get("image_uris") or {}
     faces = card.get("card_faces") or []
 
@@ -84,9 +112,9 @@ def _store(card):
             scryfall_id, name, set_code, set_name, collector_number, rarity,
             mana_cost, cmc, type_line, oracle_text, power, toughness,
             colors, color_identity, keywords, legalities,
-            image_small, image_normal, price_usd, scryfall_uri, layout,
-            card_faces, fetched_at, enriched, enrich_error
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,NULL)
+            image_small, image_normal, price_usd, price_usd_foil, price_usd_etched,
+            scryfall_uri, layout, card_faces, fetched_at, enriched, enrich_error
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,NULL)
         ON CONFLICT(scryfall_id) DO UPDATE SET
             name=excluded.name, set_code=excluded.set_code,
             set_name=excluded.set_name, collector_number=excluded.collector_number,
@@ -96,7 +124,8 @@ def _store(card):
             colors=excluded.colors, color_identity=excluded.color_identity,
             keywords=excluded.keywords, legalities=excluded.legalities,
             image_small=excluded.image_small, image_normal=excluded.image_normal,
-            price_usd=excluded.price_usd, scryfall_uri=excluded.scryfall_uri,
+            price_usd=excluded.price_usd, price_usd_foil=excluded.price_usd_foil,
+            price_usd_etched=excluded.price_usd_etched, scryfall_uri=excluded.scryfall_uri,
             layout=excluded.layout, card_faces=excluded.card_faces,
             fetched_at=excluded.fetched_at, enriched=1, enrich_error=NULL
         """,
@@ -119,7 +148,7 @@ def _store(card):
             json.dumps(card.get("legalities") or {}),
             images.get("small"),
             images.get("normal"),
-            (card.get("prices") or {}).get("usd"),
+            *_prices(card),
             card.get("scryfall_uri"),
             card.get("layout"),
             json.dumps(faces) if faces else None,
@@ -203,6 +232,7 @@ def _run(ids):
         # Commanders can only be spotted once type lines are known.
         try:
             _detect_commanders()
+            db.record_value()
         except Exception:  # noqa: BLE001 - detection is best-effort
             pass
         if progress["errors"]:
@@ -240,12 +270,12 @@ def _name_for(scryfall_id):
 # ------------------------------------------------------------------ prices
 
 def refresh_prices():
-    """Re-fetch just the price of every card already cached.
+    """Re-fetch the price and legality of every card already cached.
 
-    Prices are the one cached field that goes stale on its own -- everything
-    else about a printing is fixed once it's published. A full re-enrich would
-    rewrite oracle text, images and legalities for thousands of cards to get
-    them; this asks Scryfall for the same batches but keeps only what moves.
+    Those are the cached fields that go stale on their own: prices move and ban
+    lists change, while everything else about a printing is fixed once it's
+    published. This asks Scryfall for the same batches a full re-enrich would,
+    but keeps only what moves.
     """
     with _lock:
         if progress["running"]:
@@ -285,11 +315,13 @@ def _run_prices(ids):
                         # A card with no USD price (unpriced promo, or a
                         # printing delisted from the market) writes NULL back
                         # rather than keeping a number that no longer holds.
+                        _remember_price(card)
                         db.execute(
-                            """UPDATE cards SET price_usd = ?, fetched_at = ?
+                            """UPDATE cards SET price_usd = ?, price_usd_foil = ?,
+                                 price_usd_etched = ?, legalities = ?, fetched_at = ?
                                WHERE scryfall_id = ?""",
-                            ((card.get("prices") or {}).get("usd"), stamp,
-                             card.get("id")),
+                            (*_prices(card), json.dumps(card.get("legalities") or {}),
+                             stamp, card.get("id")),
                         )
                 except Exception as exc:  # noqa: BLE001 - partial failure is fine
                     progress["errors"] += len(batch)
@@ -302,12 +334,163 @@ def _run_prices(ids):
                 time.sleep(REQUEST_DELAY)
     finally:
         progress["running"] = False
+        try:
+            db.record_value()
+            if not progress["errors"]:
+                db.set_setting("foil_prices_loaded", "1")
+        except Exception:  # noqa: BLE001 - bookkeeping, not worth a crash
+            pass
         if progress["errors"]:
             progress["message"] = (
                 f"Finished with {progress['errors']} card(s) Scryfall didn't price"
             )
         else:
             progress["message"] = f"Refreshed {progress['done']} prices"
+
+
+def backfill_foil_prices():
+    """One refresh for databases from before foil prices were stored."""
+    if db.get_setting("foil_prices_loaded"):
+        return
+    if db.query_one(
+        """SELECT 1 FROM collection_items ci JOIN cards c USING (scryfall_id)
+           WHERE c.enriched = 1 AND LOWER(ci.foil) IN ('foil', 'etched')
+             AND c.price_usd_foil IS NULL AND c.price_usd_etched IS NULL LIMIT 1"""
+    ):
+        refresh_prices()
+
+
+# ---------------------------------------------------------------- matching
+
+def _faces(name):
+    """Names a card answers to: the full name, and each face of it."""
+    name = (name or "").lower()
+    return {name, *name.split(" // ")}
+
+
+def cached_printing(name, set_code="", number="", exact=False):
+    """A cached card by name, preferring the printing asked for.
+
+    With `exact`, a different printing doesn't count as a match.
+    """
+    front = name.split(" // ")[0]
+    rows = db.query(
+        """SELECT scryfall_id, name, set_code, collector_number, rarity FROM cards
+           WHERE enriched = 1 AND (name = ? COLLATE NOCASE OR name = ? COLLATE NOCASE
+                                   OR name LIKE ? ESCAPE '!')""",
+        (name, front, front.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+         + " // %"),
+    )
+
+    def fit(row):
+        same_set = bool(set_code) and (row["set_code"] or "").upper() == set_code.upper()
+        same_number = bool(number) and str(row["collector_number"]) == str(number)
+        return (same_set and (same_number or not number), same_set)
+
+    if exact and set_code:
+        rows = [r for r in rows if fit(r)[0]]
+    return max(rows, key=fit) if rows else None
+
+
+def resolve(rows):
+    """Fill in scryfall_id for rows that only have a name or a printing.
+
+    Returns the names nothing matched. Anything new is cached on the way, so
+    the lookups that follow an import find it already there.
+    """
+    todo = []
+    for row in rows:
+        if row.get("scryfall_id"):
+            continue
+        hit = cached_printing(row["name"], row.get("set_code") or "",
+                              row.get("collector_number") or "", exact=True)
+        if hit:
+            row.update(hit)
+        else:
+            todo.append(row)
+
+    def by_printing(row):
+        if row.get("set_code") and row.get("collector_number"):
+            return {"set": row["set_code"].lower(),
+                    "collector_number": str(row["collector_number"])}
+        if row.get("set_code"):
+            return {"name": row["name"].split(" // ")[0], "set": row["set_code"].lower()}
+        return None
+
+    def by_name(row):
+        return {"name": row["name"].split(" // ")[0]}
+
+    # The printing first; then the name alone, for set codes Scryfall spells
+    # differently and collector numbers that turn out to be another card.
+    with httpx.Client(headers=HEADERS, timeout=30) as client:
+        for identify in (by_printing, by_name):
+            asks = [(r, identify(r)) for r in todo]
+            asks = [(r, i) for r, i in asks if i]
+            for start in range(0, len(asks), BATCH_SIZE):
+                batch = asks[start:start + BATCH_SIZE]
+                unique = list({json.dumps(i, sort_keys=True): i for _, i in batch}.values())
+                for attempt in range(4):
+                    _throttle()
+                    resp = client.post(f"{API}/cards/collection",
+                                       json={"identifiers": unique})
+                    if resp.status_code != 429:
+                        break
+                    time.sleep(1 + attempt)
+                resp.raise_for_status()
+                found = resp.json().get("data", [])
+                for card in found:
+                    _store(card)
+                for row, ident in batch:
+                    hit = next((
+                        c for c in found
+                        if _faces(row["name"]) & _faces(c["name"])
+                        and ("set" not in ident or c["set"] == ident["set"])
+                        and ("collector_number" not in ident
+                             or c["collector_number"] == ident["collector_number"])
+                    ), None)
+                    if hit:
+                        row.update(
+                            scryfall_id=hit["id"], name=hit["name"],
+                            set_code=hit["set"].upper(), rarity=hit.get("rarity") or "",
+                            collector_number=hit["collector_number"],
+                        )
+            todo = [r for r in todo if not r.get("scryfall_id")]
+    return [r["name"] for r in todo]
+
+
+def printings(name):
+    """Every paper printing of a card, newest first. Nothing is cached."""
+    with httpx.Client(headers=HEADERS, timeout=20) as client:
+        quoted = name.replace('"', "")
+        resp = _get(client, "/cards/search", {
+            "q": f'!"{quoted}" game:paper', "unique": "prints", "order": "released"})
+        if resp.status_code == 404:
+            return []
+        resp.raise_for_status()
+        return [{
+            "scryfall_id": c["id"], "name": c["name"], "set_code": c["set"].upper(),
+            "set_name": c.get("set_name"), "collector_number": c["collector_number"],
+            "finishes": {
+                stored: price for stored, theirs, price in zip(
+                    ("normal", "foil", "etched"), ("nonfoil", "foil", "etched"),
+                    _prices(c))
+                if theirs in (c.get("finishes") or [])
+            },
+        } for c in resp.json().get("data", [])]
+
+
+def fetch(scryfall_id):
+    """Cache one exact printing. Returns its card row, or None."""
+    row = db.query_one("SELECT * FROM cards WHERE scryfall_id = ? AND enriched = 1",
+                       (scryfall_id,))
+    if row:
+        return row
+    with httpx.Client(headers=HEADERS, timeout=20) as client:
+        resp = _get(client, f"/cards/{scryfall_id}", {})
+        if resp.status_code != 200:
+            return None
+        _store(resp.json())
+    return db.query_one("SELECT * FROM cards WHERE scryfall_id = ?", (scryfall_id,))
 
 
 def search_by_name(name):

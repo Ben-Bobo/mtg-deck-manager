@@ -16,6 +16,10 @@ const state = {
   alive: null,
   versions: [],
   hand: null,
+  cardOpen: null,
+  cardCopies: [],
+  wish: [],
+  importFile: null,
 };
 
 const COLORS = ['W', 'U', 'B', 'R', 'G', 'C'];
@@ -83,6 +87,16 @@ function fmtSize(bytes) {
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+function money(n) {
+  return `$${(Number(n) || 0).toLocaleString(undefined,
+    { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+// A value safe to drop into a double-quoted inline handler.
+function arg(v) { return esc(JSON.stringify(v)); }
+
+const ROLE_NAMES = { ramp: 'Ramp', draw: 'Card draw', removal: 'Removal', wipe: 'Board wipe' };
+
 // Fisher-Yates. Array.sort with a random comparator is not a shuffle -- it
 // biases toward the original order and the bias is exactly what a sample hand
 // is meant to reveal.
@@ -112,6 +126,7 @@ const ui = {
 
     if (view === 'decks') this.loadDecks();
     if (view === 'collection') this.loadCollection(true);
+    if (view === 'wishlist') this.loadWishlist();
     if (view === 'stats') this.loadStats();
     if (view === 'lab') this.loadLab();
     if (view === 'import') this.pollEnrich();
@@ -197,7 +212,7 @@ const ui = {
         <div class="cmdr">${d.commander ? esc(d.commander) : '<span class="faint">No commander set</span>'}</div>
         <div class="meta">
           <span>${flag} cards${d.maybe_count ? ` · ${d.maybe_count} maybe` : ''}</span>
-          <span>${d.source === 'manabox' ? 'from CSV' : 'built here'}</span>
+          <span>${d.wins || d.losses ? `${d.wins}–${d.losses} · ` : ''}${d.source === 'manabox' ? 'from CSV' : 'built here'}</span>
         </div>
       </div>`;
     }).join('');
@@ -233,7 +248,9 @@ const ui = {
     this.renderDeckCards();
     this.renderCurve(s);
     this.renderBreakdown(s);
+    this.renderRoles(d);
     this.checkLegality(id);
+    this.loadGames(id);
     this.loadVersions(id);
 
     document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
@@ -252,21 +269,18 @@ const ui = {
       return;
     }
     if (r.ok) {
-      host.innerHTML = `<div class="legal-ok">All ${r.total} cards are inside
-        ${esc(r.commander)}'s colour identity ${pips(r.identity)}.</div>`;
+      host.innerHTML = `<div class="legal-ok">Legal ${esc(r.format)} deck: ${r.total} cards${
+        r.commander ? `, all inside ${esc(r.commander)}'s colour identity ${pips(r.identity)}` : ''}.</div>`;
       return;
     }
 
     let html = '<div class="legal-warn">';
-    if (r.illegal.length) {
-      html += `<h4>${r.illegal.length} card(s) outside ${esc(r.commander)}'s
-        colour identity ${pips(r.identity)}</h4>`;
-      html += r.illegal.map((c) => `<div class="item">
+    for (const issue of r.issues) {
+      html += `<h4>${esc(issue.title)}</h4>`;
+      html += issue.cards.map((c) => `<div class="item">
         <span class="nm">${esc(c.name)}</span>
-        <span class="why">${esc(c.mana_cost || '')} — identity
-          ${c.identity.join('') || 'colourless'}, illegal:
-          <b>${c.offending.join('')}</b></span>
-        <button class="btn small danger" onclick="ui.bumpTo0('${c.scryfall_id}')">Remove</button>
+        <span class="why">${esc(c.why)}</span>
+        <button class="btn small" onclick="ui.showCard('${c.scryfall_id}')">View</button>
       </div>`).join('');
     }
     if (r.unknown.length) {
@@ -276,10 +290,139 @@ const ui = {
     host.innerHTML = html + '</div>';
   },
 
-  async bumpTo0(scryfallId) {
-    await api(`/api/decks/${state.deck.id}/cards/${scryfallId}`, { method: 'DELETE' });
-    toast('Removed');
-    this.openDeck(state.deck.id);
+  // --------------------------------------------------------------- roles
+
+  renderRoles(d) {
+    document.getElementById('deckRoles').innerHTML = d.roles.map((r) => `
+      <button class="role-row" onclick="ui.showRole('${r.role}')"
+              title="A rough starting point is about ${r.target}">
+        <span>${esc(r.label)}</span>
+        <span class="val ${r.n < r.target ? 'short' : ''}">${r.n} / ${r.target}</span>
+        <span class="track"><i style="width:${Math.min(100, (r.n / r.target) * 100)}%"></i></span>
+      </button>`).join('')
+      + '<div class="faint small mt">Estimated from card text. Open a card to correct it.</div>';
+  },
+
+  showRole(role) {
+    const info = state.deck.roles.find((r) => r.role === role);
+    const cards = state.deck.cards.filter((c) => (role === 'lands'
+      ? front(c.type_line).includes('Land') : c.roles.includes(role)));
+    this.modal(`<h3>${esc(info.label)}: ${info.n}</h3>
+      ${cards.map((c) => `<div class="rank-row" style="cursor:pointer"
+          onclick="ui.showCard('${c.scryfall_id}')">
+        <span class="n">${c.quantity}×</span><span class="nm">${esc(c.name)}</span>
+      </div>`).join('') || '<div class="faint small">None in this deck.</div>'}`);
+  },
+
+  async saveRoles(name, reset) {
+    const picked = [...document.querySelectorAll('#cardRoles input:checked')].map((i) => i.value);
+    await api('/api/roles', {
+      method: 'POST', body: JSON.stringify({ name, roles: reset ? null : picked }),
+    });
+    toast(reset ? 'Back to the estimate' : 'Roles saved');
+    this.refreshBehind();
+    if (reset) this.showCard(state.cardOpen);
+  },
+
+  // --------------------------------------------------------------- games
+
+  async loadGames(deckId) {
+    let g;
+    try { g = await api(`/api/decks/${deckId}/games`); } catch (_) { return; }
+    document.getElementById('deckGames').innerHTML = g.games.length
+      ? `<div class="mb"><b>${g.win}–${g.loss}${g.draw ? `–${g.draw}` : ''}</b>
+           <span class="faint small">${g.rate}% won</span></div>
+         <div style="max-height:190px;overflow-y:auto">${g.games.map((x) => `
+           <div class="version-row"><span class="nm" title="${esc(x.notes || '')}">
+             ${{ win: 'Won', loss: 'Lost', draw: 'Drew' }[x.result]}${x.opponents ? ` vs ${esc(x.opponents)}` : ''}
+             <span class="faint">${esc(x.played_on)}${x.notes ? ` · ${esc(x.notes)}` : ''}</span></span>
+             <button class="btn small ghost" title="Delete this game"
+                     onclick="ui.deleteGame(${x.id})">×</button></div>`).join('')}</div>`
+      : '<div class="faint small">No games logged yet.</div>';
+  },
+
+  logGame() {
+    const d = new Date();
+    const today = [d.getFullYear(), d.getMonth() + 1, d.getDate()]
+      .map((n) => String(n).padStart(2, '0')).join('-');
+    this.modal(`<h3>Log a game</h3>
+      <label class="field"><span>Date</span>
+        <input type="date" id="gameDate" value="${today}" max="${today}"></label>
+      <label class="field"><span>Against (optional)</span>
+        <input type="text" id="gameOpp" placeholder="Atraxa, Krenko, Edgar Markov"></label>
+      <label class="field"><span>Notes (optional)</span>
+        <input type="text" id="gameNotes" placeholder="Flooded out on turn six"></label>
+      <div class="row">
+        <button class="btn primary" onclick="ui.saveGame('win')">Won</button>
+        <button class="btn" onclick="ui.saveGame('loss')">Lost</button>
+        <button class="btn" onclick="ui.saveGame('draw')">Draw</button>
+      </div>`);
+  },
+
+  async saveGame(result) {
+    try {
+      await api(`/api/decks/${state.deck.id}/games`, {
+        method: 'POST',
+        body: JSON.stringify({
+          result,
+          played_on: document.getElementById('gameDate').value,
+          opponents: document.getElementById('gameOpp').value,
+          notes: document.getElementById('gameNotes').value,
+        }),
+      });
+      this.closeModal();
+      this.loadGames(state.deck.id);
+    } catch (e) { toast(e.message, true); }
+  },
+
+  async deleteGame(id) {
+    if (!confirm('Delete this game?')) return;
+    await api(`/api/games/${id}`, { method: 'DELETE' });
+    this.loadGames(state.deck.id);
+  },
+
+  // -------------------------------------------------------------- combos
+
+  async findCombos() {
+    this.modal('<h3>Combos</h3><p class="small muted">Asking Commander Spellbook…</p>', 'wide');
+    const deckId = state.deck.id;
+    let r;
+    try { r = await api(`/api/decks/${deckId}/combos`); }
+    catch (e) { this.closeModal(); return toast(e.message, true); }
+
+    const row = (c) => `<details class="combo-card">
+      <summary><b>${c.cards.map(esc).join(' + ')}</b>
+        <div class="small muted">${c.produces.map(esc).join(', ')}</div>
+        ${c.missing.map((m) => `<span class="chip ${m.owned ? 'free' : 'conflict'}">${
+          m.owned ? 'you own' : 'need'} ${esc(m.name)}</span>
+          <button class="btn small" onclick="event.preventDefault();
+            ui.comboAdd(${arg(m.name)}, ${m.owned})">${m.owned ? 'Add to deck' : 'Wishlist'}</button>`).join(' ')}
+        ${c.also_needs.length ? `<div class="faint small">Also needs: ${c.also_needs.map(esc).join(', ')}</div>` : ''}
+      </summary>
+      ${c.prerequisites ? `<div class="steps">${esc(c.prerequisites)}</div>` : ''}
+      <div class="steps">${esc(c.description)}</div>
+      <a class="small" href="${esc(c.url)}" target="_blank" rel="noopener">View on Commander Spellbook</a>
+    </details>`;
+
+    this.modal(`<h3>Combos</h3>
+      <div class="section-head"><h4>In this deck</h4><span class="n">${r.included.length}</span></div>
+      ${r.included.map(row).join('') || '<div class="faint small">No known combos in this deck.</div>'}
+      <div class="section-head"><h4>One card away</h4><span class="n">${r.almost_total}</span></div>
+      ${r.almost.map(row).join('') || '<div class="faint small">Nothing close.</div>'}
+      ${r.almost_total > r.almost.length ? `<div class="faint small">Showing ${r.almost.length}:
+        cards you own first, then the most popular.</div>` : ''}
+      <p class="faint small mt">Combo data from
+        <a href="https://commanderspellbook.com" target="_blank" rel="noopener">Commander Spellbook</a>.</p>`, 'wide');
+  },
+
+  async comboAdd(name, owned) {
+    try {
+      await api(owned ? `/api/decks/${state.deck.id}/cards` : '/api/wishlist', {
+        method: 'POST', body: JSON.stringify({ name, quantity: 1 }),
+      });
+      toast(owned ? `Added ${name} to the deck` : `Added ${name} to the wishlist`);
+      if (owned) this.openDeck(state.deck.id);
+    } catch (e) { toast(e.message, true); }
   },
 
   renderDeckCards() {
@@ -335,8 +478,9 @@ const ui = {
       <span class="chips">${cmdr}${shortfall}${elsewhere}</span>
       <span class="cost mono" title="${esc(c.mana_cost || '')}">${esc(front(c.mana_cost))}</span>
       <span class="actions" onclick="event.stopPropagation()">
-        ${maybe ? '' : `<button title="Make commander"
-          onclick="ui.setCommander('${c.scryfall_id}')">★</button>`}
+        ${maybe ? '' : `<button
+          title="${c.is_commander ? 'Remove as commander' : 'Make commander, or add as a partner'}"
+          onclick="ui.setCommander('${c.scryfall_id}', ${!c.is_commander})">${c.is_commander ? '☆' : '★'}</button>`}
         ${c.is_commander ? '' : `<button
           title="${maybe ? 'Move into the deck' : 'Move to the maybeboard'}"
           onclick="ui.setMaybe('${c.scryfall_id}', ${!maybe})">${maybe ? '↑' : '?'}</button>`}
@@ -594,6 +738,11 @@ const ui = {
         <button class="btn small" onclick="ui.refreshPrices()">Refresh prices</button>
       </div>
 
+      <div class="panel mb">
+        <div class="eyebrow">Collection value over time</div>
+        <div id="valueChart"></div>
+      </div>
+
       ${t.unenriched ? `<div class="panel mb"><span class="small">
         ${t.unenriched} card(s) still need a Scryfall lookup — some numbers below will
         be low until that finishes.
@@ -644,6 +793,15 @@ const ui = {
         </div>
 
         <div class="panel">
+          <div class="eyebrow">Biggest price moves (90 days)</div>
+          ${s.movers.map((m) => `<div class="rank-row" style="cursor:pointer"
+              onclick="ui.showCard('${m.scryfall_id}')">
+            <span class="nm">${esc(m.name)} <span class="faint">since ${esc(m.since)}</span></span>
+            <span class="amt">${m.change > 0 ? '▲ +' : '▼ −'}${money(Math.abs(m.change))}</span></div>`).join('')
+            || '<div class="faint small">Shows up once a price refresh finds changes.</div>'}
+        </div>
+
+        <div class="panel">
           <div class="eyebrow">Most valuable</div>
           ${s.most_valuable.map((c, i) => `<div class="rank-row">
             <span class="n">${i + 1}</span>
@@ -672,6 +830,69 @@ const ui = {
           ${bars(s.binders, Math.max(1, ...s.binders.map((r) => r.n)))}
         </div>
       </div>`;
+    this.valueChart(document.getElementById('valueChart'), s.history);
+  },
+
+  // One line, spaced by real dates so a long gap between refreshes looks like
+  // one. The value axis doesn't start at zero: the question is how it moved.
+  valueChart(host, points) {
+    if (points.length < 2) {
+      host.innerHTML = `<div class="faint small">${points.length
+        ? `Tracking started ${esc(points[0].day)} at ${money(points[0].value)}. ` : ''}
+        A new point is added each day you open this page; refresh prices now and then
+        so there's a change to see.</div>`;
+      return;
+    }
+    const W = Math.max(320, host.clientWidth), H = 170, L = 62, R = 12, T = 12, B = 24;
+    const at = points.map((p) => new Date(`${p.day}T00:00`).getTime());
+    const values = points.map((p) => p.value);
+    let lo = Math.min(...values), hi = Math.max(...values);
+    const pad = (hi - lo) * 0.1 || hi * 0.05 || 1;
+    lo = Math.max(0, lo - pad); hi += pad;
+    const x = (t) => L + ((t - at[0]) / (at[at.length - 1] - at[0])) * (W - L - R);
+    const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+    const label = (v) => (hi - lo < 10 ? money(v) : `$${Math.round(v).toLocaleString()}`);
+    const last = points.length - 1;
+
+    host.innerHTML = `<div class="vchart">
+      <svg viewBox="0 0 ${W} ${H}" height="${H}" role="img"
+           aria-label="Collection value from ${money(values[0])} on ${esc(points[0].day)}
+             to ${money(values[last])} on ${esc(points[last].day)}">
+        ${[0, 1, 2, 3].map((i) => lo + ((hi - lo) * i) / 3).map((v) => `
+          <line class="grid-line" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/>
+          <text x="${L - 8}" y="${y(v) + 3}" text-anchor="end">${label(v)}</text>`).join('')}
+        <text x="${L}" y="${H - 6}">${esc(points[0].day)}</text>
+        <text x="${W - R}" y="${H - 6}" text-anchor="end">${esc(points[last].day)}</text>
+        <polyline class="line" points="${points.map((p, i) => `${x(at[i])},${y(p.value)}`).join(' ')}"/>
+        <line class="cross" y1="${T}" y2="${H - B}" visibility="hidden"/>
+        <circle class="dot" r="4" cx="${x(at[last])}" cy="${y(values[last])}"/>
+      </svg><div class="tip hidden"></div></div>
+      <details class="small faint mt"><summary>Show as a table</summary>
+        <div class="vtable breakdown">${points.slice().reverse().map((p) =>
+          `<div class="r"><span>${esc(p.day)} · ${p.copies.toLocaleString()} cards</span>
+            <span>${money(p.value)}</span></div>`).join('')}</div></details>`;
+
+    const svg = host.querySelector('svg'), tip = host.querySelector('.tip');
+    const cross = host.querySelector('.cross'), dot = host.querySelector('.dot');
+    const mark = (i) => {
+      dot.setAttribute('cx', x(at[i])); dot.setAttribute('cy', y(values[i]));
+      cross.setAttribute('x1', x(at[i])); cross.setAttribute('x2', x(at[i]));
+    };
+    svg.addEventListener('pointermove', (e) => {
+      const box = svg.getBoundingClientRect();
+      const mx = ((e.clientX - box.left) / box.width) * W;
+      let i = 0;
+      at.forEach((t, j) => { if (Math.abs(x(t) - mx) < Math.abs(x(at[i]) - mx)) i = j; });
+      mark(i);
+      cross.setAttribute('visibility', 'visible');
+      tip.textContent = `${points[i].day} · ${money(values[i])}`;
+      tip.classList.remove('hidden');
+      const px = (x(at[i]) / W) * box.width;
+      tip.style.left = `${px > box.width / 2 ? px - tip.offsetWidth - 10 : px + 10}px`;
+    });
+    svg.addEventListener('pointerleave', () => {
+      mark(last); cross.setAttribute('visibility', 'hidden'); tip.classList.add('hidden');
+    });
   },
 
   async bump(scryfallId, delta) {
@@ -685,11 +906,12 @@ const ui = {
     this.openDeck(state.deck.id);
   },
 
-  async setCommander(scryfallId) {
+  async setCommander(scryfallId, on) {
     await api(`/api/decks/${state.deck.id}/cards/${scryfallId}`, {
-      method: 'PATCH', body: JSON.stringify({ is_commander: true, quantity: 1 }),
+      method: 'PATCH', body: JSON.stringify(on ? { is_commander: true, quantity: 1 }
+                               : { is_commander: false }),
     });
-    toast('Commander set');
+    toast(on ? 'Commander set' : 'No longer a commander');
     this.openDeck(state.deck.id);
   },
 
@@ -752,11 +974,13 @@ const ui = {
 
     state.hand = { library, deck: [], drawn: [], mulligans: 0 };
 
-    const cmdr = state.deck.cards.find((c) => c.is_commander);
+    const cmdr = state.deck.cards.filter((c) => c.is_commander);
     this.modal(`
       <h3>Sample hand</h3>
-      <p class="small muted">${cmdr
-        ? `${esc(cmdr.name)} starts in the command zone, so it isn't shuffled in.`
+      <p class="small muted">${cmdr.length
+        ? `${cmdr.map((c) => esc(c.name)).join(' and ')} ${cmdr.length > 1
+          ? "start in the command zone, so they aren't"
+          : "starts in the command zone, so it isn't"} shuffled in.`
         : 'No commander set, so the whole list is shuffled together.'}</p>
       <div class="note mb" id="handNote"></div>
       <div id="handCards" class="hand"></div>
@@ -870,9 +1094,10 @@ Deck
         ? `${r.cards} cards added, from all ${r.total} lines`
         : `${r.cards} of ${r.total_cards} cards added `
           + `(${r.added.length} of ${r.total} lines)`;
+      const aside = r.maybe ? ` · ${r.maybe} on the maybeboard` : '';
       host.innerHTML = `
         <div class="change-row add"><span class="op">+</span>
-          <span class="nm">${summary}</span></div>
+          <span class="nm">${summary}${aside}</span></div>
         ${r.skipped.length ? `<div class="section-head"><h4>Skipped</h4>
           <span class="n">${r.skipped.length}</span></div>
           ${r.skipped.map((s) => `<div class="change-row">
@@ -948,7 +1173,7 @@ Deck
           <span class="n">${rows.reduce((a, c) => a + c.need, 0)}</span></div>
         <div class="faint small mb">${note}</div>
         ${rows.map((c) => {
-          const each = Number(c.price_usd) || 0;
+          const each = c.price || 0;
           return `<div class="rank-row">
             <span class="n">${c.need}×</span>
             <span class="nm">${esc(front(c.name))}
@@ -1044,8 +1269,8 @@ Deck
       </div>`;
     }).join('');
 
-    host.innerHTML = reset ? `<div class="card-list">${rows}</div>`
-      : host.innerHTML.replace('</div>', rows + '</div>');
+    if (reset) host.innerHTML = `<div class="card-list">${rows}</div>`;
+    else host.querySelector('.card-list').insertAdjacentHTML('beforeend', rows);
 
     document.getElementById('collSub').textContent =
       `${data.totals.printings || 0} unique printings · ${data.totals.copies || 0} total copies`;
@@ -1062,9 +1287,16 @@ Deck
     const decks = c.decks.length
       ? c.decks.map((d) => `<span class="chip">${esc(d.name)}${d.is_commander ? ' ★' : ''}</span>`).join(' ')
       : '<span class="faint small">Not in any deck</span>';
-    const copies = c.copies.map((p) =>
-      `<div class="r small"><span>${esc(p.binder_name || 'Collection')} · ${esc(p.foil)}</span>
-       <span class="mono">${p.quantity}</span></div>`).join('');
+    state.cardOpen = scryfallId;
+    state.cardCopies = c.copies;
+    const copies = c.copies.map((p, i) => `<div class="copy-row">
+      <span class="grow">${esc(p.binder_name || 'Collection')} · ${esc(p.foil)}${
+        p.price ? ` · ${money(p.price)}` : ''}</span>
+      <button class="btn small" title="One fewer" onclick="ui.editCopies(${i}, -1)">−</button>
+      <span class="mono">${p.quantity}</span>
+      <button class="btn small" title="One more" onclick="ui.editCopies(${i}, 1)">+</button>
+    </div>`).join('');
+    const isLand = front(c.type_line).includes('Land');
 
     this.modal(`
       <div class="card-detail">
@@ -1074,17 +1306,186 @@ Deck
         <div>
           <h3>${esc(c.name)}</h3>
           <div class="faint small mb">${esc(c.type_line || '')} · ${esc(c.set_code || '')} ·
-            ${esc(c.rarity || '')} ${c.price_usd ? `· $${c.price_usd}` : ''}</div>
+            ${esc(c.rarity || '')} ${c.price ? `· ${money(c.price)}` : ''}</div>
           <div>${pips(c.color_identity)} <span class="mono small">${esc(c.mana_cost || '')}</span></div>
           ${c.oracle_text ? `<div class="oracle">${esc(c.oracle_text)}</div>` : ''}
           <div class="eyebrow mt">In decks</div>
           <div class="chips">${decks}</div>
           <div class="eyebrow mt">Copies</div>
-          <div class="breakdown">${copies || '<span class="faint small">None</span>'}</div>
+          ${copies || '<span class="faint small">None</span>'}
+          <div class="row mt" style="flex-wrap:wrap">
+            <button class="btn small" onclick="ui.addCopy('normal')">Add a copy</button>
+            <button class="btn small" onclick="ui.addCopy('foil')">Add a foil</button>
+            <button class="btn small" onclick="ui.wishCard(${arg(c.name)}, '${c.scryfall_id}')">Add to wishlist</button>
+          </div>
+          ${isLand ? '' : `<div class="eyebrow mt">Role</div>
+          <div class="row small" id="cardRoles" style="flex-wrap:wrap">
+            ${Object.entries(ROLE_NAMES).map(([k, label]) => `<label class="row small">
+              <input type="checkbox" style="width:auto" value="${k}" ${c.roles.includes(k) ? 'checked' : ''}
+                     onchange="ui.saveRoles(${arg(c.name)})"> ${label}</label>`).join('')}
+            ${c.roles_saved ? `<button class="btn small ghost"
+              onclick="ui.saveRoles(${arg(c.name)}, true)">Use the estimate</button>` : ''}
+          </div>`}
           ${c.scryfall_uri ? `<a class="btn small mt" style="display:inline-block;text-decoration:none"
             href="${c.scryfall_uri}" target="_blank" rel="noopener">View on Scryfall</a>` : ''}
         </div>
       </div>`);
+  },
+
+  // The card window sits over a view whose numbers it can change.
+  refreshBehind() {
+    if (state.view === 'deck') {
+      return api(`/api/decks/${state.deck.id}`).then((d) => {
+        state.deck = d;
+        this.renderDeckCards();
+        this.renderRoles(d);
+      });
+    }
+    if (state.view === 'collection') this.loadCollection(true);
+    if (state.view === 'wishlist') this.loadWishlist();
+    this.loadFootStats();
+    return null;
+  },
+
+  async editCopies(i, delta) {
+    const { price, ...copy } = state.cardCopies[i];
+    try {
+      await api('/api/collection/cards', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          ...copy, scryfall_id: state.cardOpen, quantity: copy.quantity + delta,
+          condition: copy.condition || '', language: copy.language || '',
+          binder_name: copy.binder_name || '',
+        }),
+      });
+      this.showCard(state.cardOpen);
+      this.refreshBehind();
+    } catch (e) { toast(e.message, true); }
+  },
+
+  async addCopy(foil, scryfallId) {
+    try {
+      const r = await api('/api/collection/cards', {
+        method: 'POST',
+        body: JSON.stringify({ scryfall_id: scryfallId || state.cardOpen, foil }),
+      });
+      toast(`${r.name}: ${r.quantity} added here`);
+      if (!scryfallId) this.showCard(state.cardOpen);
+      this.refreshBehind();
+    } catch (e) { toast(e.message, true); }
+  },
+
+  // Name first, then the exact printing. The window stays open so a stack of
+  // new cards can be entered one after another.
+  addToCollection() {
+    this.modal(`<h3>Add cards you own</h3>
+      <input type="text" id="ownSearch" autocomplete="off" placeholder="Card name">
+      <div id="ownResults" class="mt"></div>`);
+    const box = document.getElementById('ownSearch');
+    box.addEventListener('input', debounce(async () => {
+      const q = box.value.trim();
+      if (q.length < 2) return;
+      let names;
+      try { names = await api(`/api/cardnames?q=${encodeURIComponent(q)}`); }
+      catch (e) { return toast(e.message, true); }
+      if (q !== box.value.trim()) return;   // a later keystroke got there first
+      document.getElementById('ownResults').innerHTML = names.slice(0, 12).map((n) =>
+        `<div class="rank-row" style="cursor:pointer" onclick="ui.pickPrinting(${arg(n)})">
+           <span class="nm">${esc(n)}</span></div>`).join('')
+        || '<div class="faint small">No card by that name.</div>';
+    }, 220));
+    box.focus();
+  },
+
+  async pickPrinting(name) {
+    const host = document.getElementById('ownResults');
+    host.innerHTML = '<div class="faint small">Finding printings…</div>';
+    let list;
+    try { list = await api(`/api/printings?name=${encodeURIComponent(name)}`); }
+    catch (e) { host.innerHTML = ''; return toast(e.message, true); }
+    host.innerHTML = `<div class="eyebrow">${esc(name)}: which printing?</div>` + (list.map((p) => `
+      <div class="copy-row"><span class="grow">${esc(p.set_name)}
+          <span class="faint mono">${esc(p.set_code)} ${esc(p.collector_number)}</span></span>
+        ${Object.entries(p.finishes).map(([finish, price]) => `<button class="btn small"
+          onclick="ui.addCopy('${finish}', '${p.scryfall_id}')">+ ${finish}${
+            price ? ` ${money(price)}` : ''}</button>`).join('')}
+      </div>`).join('') || '<div class="faint small">No paper printings found.</div>');
+  },
+
+  // ------------------------------------------------------------ wishlist
+
+  async loadWishlist() {
+    const host = document.getElementById('wishBody');
+    let r;
+    try {
+      r = await api(`/api/wishlist?include_basics=${document.getElementById('wishBasics').checked}`
+        + `&include_maybe=${document.getElementById('wishMaybe').checked}`);
+    } catch (e) { return toast(e.message, true); }
+    state.wish = r.cards;
+
+    document.getElementById('wishSub').textContent = r.cards.length
+      ? `${r.copies} card(s) to buy, about ${money(r.est_price)} at cached prices`
+        + (r.unpriced ? ` · ${r.unpriced} without a price` : '')
+        + (r.skipped_basics ? ` · ${r.skipped_basics} basic land(s) hidden` : '')
+      : 'What all your decks are short of, plus anything you add.';
+
+    if (!r.cards.length) {
+      host.innerHTML = `<div class="empty"><h3>Nothing to buy</h3>
+        <p>Your collection covers every deck. Add a card above to keep an eye on it.</p></div>`;
+      return;
+    }
+    host.innerHTML = `
+      <div class="row mb">
+        <a class="btn primary" style="text-decoration:none" target="_blank" rel="noopener"
+           href="${esc(r.tcg_url)}">Open TCGplayer Mass Entry</a>
+        <button class="btn" onclick="ui.copyCart()">Copy list</button>
+      </div>
+      ${r.cards.map((c, i) => `<div class="rank-row">
+        <span class="n">${c.need}×</span>
+        <span class="nm">${esc(front(c.name))}
+          ${c.decks.map((d) => `<span class="chip">${esc(d)}</span>`).join(' ')}
+          ${c.extra ? '<span class="chip free">added by you</span>' : ''}
+          ${c.owned ? `<span class="faint small">own ${c.owned}</span>` : ''}</span>
+        <span class="amt">${c.price ? money(c.price * c.need) : '—'}</span>
+        <button class="btn small" title="Add to your collection" onclick="ui.gotIt(${i})">Got it</button>
+        ${c.extra ? `<button class="btn small ghost" title="Take off the wishlist"
+          onclick="ui.unwish(${i})">×</button>` : ''}
+      </div>`).join('')}
+      <textarea id="cartText" rows="5" class="mt" readonly>${esc(r.cart_text)}</textarea>`;
+  },
+
+  async wishCard(name, scryfallId) {
+    try {
+      const r = await api('/api/wishlist', {
+        method: 'POST', body: JSON.stringify({ name, scryfall_id: scryfallId || null }),
+      });
+      toast(`${r.name} is on the wishlist`);
+      if (state.view === 'wishlist') this.loadWishlist();
+      return true;
+    } catch (e) { toast(e.message, true); return false; }
+  },
+
+  async addWish() {
+    const box = document.getElementById('wishName');
+    const name = box.value.trim();
+    if (name && await this.wishCard(name)) box.value = '';
+  },
+
+  async unwish(i) {
+    await api(`/api/wishlist?name=${encodeURIComponent(state.wish[i].name)}`, { method: 'DELETE' });
+    this.loadWishlist();
+  },
+
+  async gotIt(i) {
+    const c = state.wish[i];
+    try {
+      await api('/api/wishlist/got', {
+        method: 'POST', body: JSON.stringify({ scryfall_id: c.scryfall_id, quantity: c.need }),
+      });
+      toast(`Added ${c.need}× ${front(c.name)} to your collection`);
+      this.loadWishlist();
+      this.loadFootStats();
+    } catch (e) { toast(e.message, true); }
   },
 
   // ------------------------------------------------------------- deck lab
@@ -1105,6 +1506,12 @@ Deck
     claudeBtn.title = settings.claude_api_key_set
       ? `Send this prompt to ${settings.claude_model || 'claude-opus-5'} and read the reply back in`
       : 'Add a Claude API key in Settings to ask directly';
+
+    const geminiBtn = document.getElementById('labGeminiBtn');
+    geminiBtn.disabled = !settings.gemini_api_key_set;
+    geminiBtn.title = settings.gemini_api_key_set
+      ? `Send this prompt to ${settings.gemini_model || 'gemini-helium'} and read the reply back in`
+      : 'Add a Gemini API key in Settings to ask directly';
 
     const localBtn = document.getElementById('labLocalBtn');
     localBtn.disabled = !settings.local_endpoint;
@@ -1161,7 +1568,7 @@ Deck
     }
   },
 
-  // Both direct-model buttons do the same dance: lock the button so a slow
+  // Every direct-model button does the same dance: lock the button so a slow
   // answer can't be asked for twice, drop the reply in, and read the
   // suggestions straight out of it.
   async askModel(path, btnId, busyLabel) {
@@ -1197,6 +1604,10 @@ Deck
 
   labClaude() {
     return this.askModel('/api/lab/claude', 'labClaudeBtn', 'Asking Claude…');
+  },
+
+  labGemini() {
+    return this.askModel('/api/lab/gemini', 'labGeminiBtn', 'Asking Gemini…');
   },
 
   labLocal() {
@@ -1277,19 +1688,68 @@ Deck
 
   // --------------------------------------------------------------- import
 
-  async uploadCSV(file) {
+  pasteCards() {
+    this.modal(`<h3>Paste a card list</h3>
+      <p class="small muted mb">One card per line, like <span class="mono">2 Sol Ring</span> or
+        <span class="mono">1 Sol Ring (C21) 263 *F*</span>.</p>
+      <textarea id="pasteText" rows="12"></textarea>
+      <button class="btn primary mt" onclick="ui.usePasted()">Continue</button>`);
+    document.getElementById('pasteText').focus();
+  },
+
+  usePasted() {
+    const text = document.getElementById('pasteText').value;
+    if (!text.trim()) return toast('Paste a list first', true);
+    this.closeModal();
+    this.uploadCSV(new File([text], 'Pasted list.txt', { type: 'text/plain' }));
+  },
+
+  // Only a ManaBox export is certain to be a whole collection. Replacing
+  // everything with what turns out to be a decklist is worth one question.
+  askImport(file, r) {
+    state.importFile = file;
+    this.modal(`<h3>What is this file?</h3>
+      <p class="small muted mb">${esc(file.name)}: ${r.copies.toLocaleString()} cards on
+        ${r.rows.toLocaleString()} lines (${esc(r.format)}).</p>
+      <div class="row" style="flex-wrap:wrap">
+        <button class="btn primary" onclick="ui.importAs('add')">Add to my collection</button>
+        <button class="btn" onclick="ui.importAs('deck')">Make it a deck</button>
+        <button class="btn danger" onclick="ui.importAs('replace')">Replace my collection</button>
+      </div>
+      <p class="faint small mt">Adding the same file twice counts its cards twice.</p>`);
+  },
+
+  importAs(mode) {
+    this.closeModal();
+    this.uploadCSV(state.importFile, mode);
+  },
+
+  async uploadCSV(file, mode = '') {
     const fd = new FormData();
     fd.append('file', file);
     toast(`Reading ${file.name}…`);
     try {
-      const r = await api('/api/import', { method: 'POST', body: fd });
+      const r = await api(`/api/import?mode=${mode}`, { method: 'POST', body: fd });
+      if (r.needs_choice) return this.askImport(file, r);
+      if (r.deck_id) {
+        toast(`Made "${r.deck_name}" with ${r.cards} cards`);
+        await this.openDeck(r.deck_id);
+        if (r.skipped.length) this.modal(`<h3>Skipped</h3>${r.skipped.map((s) =>
+          `<div class="change-row"><span class="nm small">${esc(s)}</span></div>`).join('')}`);
+        return;
+      }
       document.getElementById('importLog').innerHTML = `<div class="panel" style="max-width:640px">
         <div class="eyebrow">Import complete</div>
         <div class="breakdown">
           <div class="r"><span>Rows read</span><span>${r.rows}</span></div>
           <div class="r"><span>Deck binders found</span><span>${r.decks.length}</span></div>
           <div class="r"><span>Cards needing lookup</span><span>${r.needs_lookup}</span></div>
+          ${r.edits_kept ? `<div class="r"><span>Your changes kept</span><span>${r.edits_kept}</span></div>` : ''}
         </div>
+        ${r.edits_dropped.length ? `<p class="small muted mt">The file has newer counts for these, so
+          it replaced the changes you made here: ${r.edits_dropped.map(esc).join(', ')}.</p>` : ''}
+        ${r.unmatched.length ? `<p class="small warn mt">Not recognised, so not imported:
+          ${r.unmatched.map(esc).join(', ')}.</p>` : ''}
         <div class="chips mt">${r.decks.map((d) => `<span class="chip">${esc(d)}</span>`).join('')}</div>
       </div>`;
       toast(`Imported ${r.rows} rows across ${r.decks.length} decks`);
@@ -1351,9 +1811,11 @@ Deck
   async loadSettings() {
     const s = await api('/api/settings');
     document.getElementById('setClaudeModel').value = s.claude_model || '';
+    document.getElementById('setGeminiModel').value = s.gemini_model || '';
     document.getElementById('setEndpoint').value = s.local_endpoint || '';
     document.getElementById('setModel').value = s.local_model || '';
     this.showKey('setClaudeKey', 'claudeKeyState', 'claudeKeyClear', s.claude_api_key_set);
+    this.showKey('setGeminiKey', 'geminiKeyState', 'geminiKeyClear', s.gemini_api_key_set);
     this.showKey('setLocalKey', 'localKeyState', 'localKeyClear', s.local_api_key_set);
     this.loadStorage();
   },
@@ -1440,12 +1902,14 @@ Deck
   async saveSettings() {
     const payload = {
       claude_model: document.getElementById('setClaudeModel').value.trim(),
+      gemini_model: document.getElementById('setGeminiModel').value.trim(),
       local_endpoint: document.getElementById('setEndpoint').value.trim(),
       local_model: document.getElementById('setModel').value.trim(),
     };
     // An empty key box means "leave the saved key alone", not "erase it" --
     // Remove key is the only thing that clears one.
     for (const [field, setting] of [['setClaudeKey', 'claude_api_key'],
+                                    ['setGeminiKey', 'gemini_api_key'],
                                     ['setLocalKey', 'local_api_key']]) {
       const typed = document.getElementById(field).value.trim();
       if (typed) payload[setting] = typed;
@@ -1548,6 +2012,7 @@ const fileInput = document.getElementById('csvFile');
 
 fileInput.addEventListener('change', (e) => {
   if (e.target.files[0]) ui.uploadCSV(e.target.files[0]);
+  e.target.value = '';   // so picking the same file again still counts
 });
 
 ['dragenter', 'dragover'].forEach((ev) =>

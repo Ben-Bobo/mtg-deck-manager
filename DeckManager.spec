@@ -58,6 +58,7 @@ exe = EXE(
     # the top. COLLECT below gathers them into dist/DeckManager/.
     exclude_binaries=True,
     name="DeckManager",
+    icon="static/icon.ico",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

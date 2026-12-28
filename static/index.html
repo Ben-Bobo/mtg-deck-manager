@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Deck Manager</title>
+<link rel="icon" href="/static/icon-small.svg" type="image/svg+xml">
+<link rel="alternate icon" href="/static/icon.ico">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Spectral:wght@500;600&display=swap" rel="stylesheet">
@@ -14,13 +16,17 @@
 <div class="app">
   <aside class="sidebar">
     <div class="brand">
-      <h1>Deck Manager</h1>
-      <div class="sub">Local Collection</div>
+      <img src="/static/icon.svg" alt="" width="42" height="42">
+      <div>
+        <h1>Deck Manager</h1>
+        <div class="sub">Local Collection</div>
+      </div>
     </div>
 
     <nav class="nav" id="nav">
       <button data-view="decks" class="on"><span class="glyph">◆</span> Decks</button>
       <button data-view="collection"><span class="glyph">▤</span> Collection</button>
+      <button data-view="wishlist"><span class="glyph">♡</span> Wishlist</button>
       <button data-view="stats"><span class="glyph">◫</span> Stats</button>
       <button data-view="lab"><span class="glyph">✳</span> Deck Lab</button>
       <button data-view="import"><span class="glyph">↥</span> Import</button>
@@ -71,6 +77,7 @@
           <button class="btn small" onclick="ui.renameDeck()">Rename</button>
           <button class="btn small" onclick="ui.copyDeck()">Duplicate</button>
           <button class="btn small" onclick="ui.sampleHand()">Sample hand</button>
+          <button class="btn small" onclick="ui.findCombos()">Combos</button>
           <button class="btn small" onclick="ui.exportDeck()">Export</button>
           <button class="btn small" onclick="ui.buyMissing()">Buy missing</button>
           <button class="btn small" onclick="ui.labFromDeck()">Open in Deck Lab</button>
@@ -108,6 +115,17 @@
             <div class="breakdown" id="breakdown"></div>
           </div>
           <div class="panel mb">
+            <div class="eyebrow">Roles</div>
+            <div id="deckRoles"></div>
+          </div>
+          <div class="panel mb">
+            <div class="spread mb">
+              <div class="eyebrow" style="margin:0">Record</div>
+              <button class="btn small ghost" onclick="ui.logGame()">Log a game</button>
+            </div>
+            <div id="deckGames"></div>
+          </div>
+          <div class="panel mb">
             <div class="spread mb">
               <div class="eyebrow" style="margin:0">Versions</div>
               <button class="btn small ghost" onclick="ui.saveVersion()"
@@ -132,6 +150,7 @@
           <h2>Collection</h2>
           <div class="note" id="collSub">Every card you own, and where it's committed.</div>
         </div>
+        <button class="btn primary" onclick="ui.addToCollection()">Add cards</button>
       </div>
 
       <div class="toolbar">
@@ -160,6 +179,31 @@
       <div class="row mt" style="justify-content:center">
         <button class="btn" id="collMore" onclick="ui.loadMore()">Load more</button>
       </div>
+    </section>
+
+    <!-- ======================================================== WISHLIST -->
+    <section id="view-wishlist" class="view hidden">
+      <div class="head">
+        <div>
+          <h2>Wishlist</h2>
+          <div class="note" id="wishSub">What all your decks are short of, plus anything you add.</div>
+        </div>
+      </div>
+      <div class="toolbar">
+        <input type="text" id="wishName" class="grow" autocomplete="off"
+               placeholder="Add a card you want, whether or not it's in a deck"
+               onkeydown="if (event.key === 'Enter') ui.addWish()">
+        <button class="btn" onclick="ui.addWish()">Add</button>
+        <label class="row small faint" style="white-space:nowrap">
+          <input type="checkbox" id="wishMaybe" style="width:auto"
+                 onchange="ui.loadWishlist()"> Include maybeboards
+        </label>
+        <label class="row small faint" style="white-space:nowrap">
+          <input type="checkbox" id="wishBasics" style="width:auto"
+                 onchange="ui.loadWishlist()"> Include basic lands
+        </label>
+      </div>
+      <div id="wishBody"></div>
     </section>
 
     <!-- =========================================================== STATS -->
@@ -194,6 +238,7 @@
           <input type="checkbox" id="labIncludeOff" style="width:auto"> Include off-color
         </label>
         <button class="btn primary" id="labClaudeBtn" onclick="ui.labClaude()">Ask Claude</button>
+        <button class="btn" id="labGeminiBtn" onclick="ui.labGemini()">Ask Gemini</button>
         <button class="btn" id="labLocalBtn" onclick="ui.labLocal()">Ask local model</button>
       </div>
 
@@ -236,22 +281,25 @@
       <div class="head">
         <div>
           <h2>Import</h2>
-          <div class="note">Drop in a fresh ManaBox export whenever your collection changes.</div>
+          <div class="note">ManaBox, Moxfield and Archidekt exports, or a plain list of cards.</div>
         </div>
       </div>
 
       <div class="panel mb" style="max-width:640px">
         <div class="drop" id="drop" onclick="document.getElementById('csvFile').click()">
           <div class="gold" style="font-size:22px">↥</div>
-          <div class="mt"><b>Drop a ManaBox CSV here</b></div>
+          <div class="mt"><b>Drop a CSV or text file here</b></div>
           <div class="faint small mt">or click to pick a file</div>
         </div>
-        <input type="file" id="csvFile" accept=".csv" class="hidden">
+        <input type="file" id="csvFile" accept=".csv,.txt" class="hidden">
 
         <div class="small faint mt">
-          Each import replaces the collection with the new snapshot. Deck binders in the
-          file get refreshed too. Decks you built inside this app are never touched.
+          A ManaBox export replaces the collection and refreshes its deck binders.
+          Changes you made here are kept, unless the new file has a different count for
+          that card. For any other file you choose what happens. Decks you built inside
+          this app are never touched.
         </div>
+        <button class="btn small mt" onclick="ui.pasteCards()">Paste a list instead</button>
       </div>
 
       <div class="panel" style="max-width:640px">
@@ -299,6 +347,32 @@
           <span>Model</span>
           <input type="text" id="setClaudeModel" spellcheck="false"
                  placeholder="claude-opus-5">
+        </label>
+        <button class="btn primary" onclick="ui.saveSettings()">Save settings</button>
+      </div>
+
+      <div class="panel mt" style="max-width:600px">
+        <div class="eyebrow">Gemini API key</div>
+        <p class="small muted mb">
+          Google offers a free tier with daily limits: make a key at
+          <a href="https://aistudio.google.com/apikey"
+          target="_blank" rel="noreferrer">aistudio.google.com</a>, no billing needed.
+          On the free tier Google may use your prompts to improve its products. The key
+          is kept in your own database and only ever sent to Google.
+        </p>
+        <label class="field">
+          <span>API key</span>
+          <input type="password" id="setGeminiKey" spellcheck="false" autocomplete="off">
+        </label>
+        <div class="row mb">
+          <span class="small faint grow" id="geminiKeyState"></span>
+          <button class="btn small ghost" id="geminiKeyClear"
+                  onclick="ui.removeKey('gemini_api_key')">Remove key</button>
+        </div>
+        <label class="field">
+          <span>Model</span>
+          <input type="text" id="setGeminiModel" spellcheck="false"
+                 placeholder="gemini-helium">
         </label>
         <button class="btn primary" onclick="ui.saveSettings()">Save settings</button>
       </div>
