@@ -8,6 +8,7 @@ const state = {
   collColors: new Set(),
   labChanges: [],
   labCall: null,
+  replyFrame: null,
   comboOpts: [],
   comboCursor: -1,
   comboPick: null,
@@ -1625,7 +1626,8 @@ Deck
           call.phase = 'thinking';
         } else if (msg.type === 'text') {
           // Suggestions left from an earlier reply don't belong under this one.
-          if (!reply) { document.getElementById('labChanges').innerHTML = ''; this.hidePeek(); }
+          const first = !reply;
+          if (first) { document.getElementById('labChanges').innerHTML = ''; this.hidePeek(); }
           call.phase = 'writing';
           reply += msg.text;
           call.chars = reply.length;
@@ -1633,6 +1635,8 @@ Deck
           const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
           box.value = reply;
           if (follow) box.scrollTop = box.scrollHeight;
+          if (first) this.showReply(true);
+          else this.queueReply();
         } else if (msg.type === 'done') {
           call.phase = 'done';
         }
@@ -1657,6 +1661,7 @@ Deck
       }
     } finally {
       clearInterval(timer);
+      if (reply) this.drawReply();
       state.labCall = null;
       this.lockLab(false);
       this.loadLab();
@@ -1716,6 +1721,61 @@ Deck
     const msg = document.getElementById('labStatusText');
     if (msg.textContent !== text) msg.textContent = text;
     document.getElementById('labStatusTime').textContent = time;
+  },
+
+  // The textarea always holds the raw reply, which is what gets parsed and
+  // saved. The formatted view is drawn from it and shown in its place.
+  showReply(formatted) {
+    const box = document.getElementById('labResponse');
+    const view = document.getElementById('labReply');
+    const on = formatted && !!box.value.trim();
+    box.classList.toggle('hidden', on);
+    view.classList.toggle('hidden', !on);
+    this.drawReplyToggle();
+    if (on) {
+      this.drawReply();
+      view.scrollTop = 0;
+    }
+  },
+
+  drawReplyToggle() {
+    const box = document.getElementById('labResponse');
+    const btn = document.getElementById('labReplyToggle');
+    btn.textContent = box.classList.contains('hidden') ? 'Edit or paste' : 'Show formatted';
+    btn.classList.toggle('hidden', !box.value.trim());
+  },
+
+  toggleReply() {
+    const box = document.getElementById('labResponse');
+    this.showReply(!box.classList.contains('hidden'));
+    // Selected, so pasting a new reply replaces the old one.
+    if (!box.classList.contains('hidden')) { box.focus(); box.select(); }
+  },
+
+  drawReply() {
+    const view = document.getElementById('labReply');
+    if (view.classList.contains('hidden')) return;
+    // Follow the text down, unless they've scrolled up to read.
+    const follow = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+    view.innerHTML = markdown(document.getElementById('labResponse').value);
+    if (follow && state.labCall) view.scrollTop = view.scrollHeight;
+  },
+
+  // Text can arrive many times a second; once per frame is enough to redraw.
+  queueReply() {
+    if (state.replyFrame) return;
+    state.replyFrame = requestAnimationFrame(() => {
+      state.replyFrame = null;
+      this.drawReply();
+    });
+  },
+
+  // A whole reply pasted in is shown formatted; a snippet pasted while editing
+  // leaves the editor open.
+  replyPasted() {
+    const box = document.getElementById('labResponse');
+    const whole = box.selectionStart === 0 && box.selectionEnd === box.value.length;
+    if (whole) setTimeout(() => this.showReply(true));
   },
 
   labStop() { state.labCall?.abort.abort(); },
@@ -1816,6 +1876,7 @@ Deck
     if (!n) return;
     document.getElementById('labPrompt').value = n.prompt || '';
     document.getElementById('labResponse').value = n.response || '';
+    this.showReply(true);
     this.parseResponse();
   },
 
