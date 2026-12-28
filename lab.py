@@ -9,8 +9,14 @@ so the parsing step is the only thing left. Three routes exist: chat_claude()
 talks to the Anthropic API, chat_gemini() to Google's, and chat_local() to any
 OpenAI-compatible server -- a local one (Ollama, LM Studio, llama.cpp) or a
 hosted service with a key.
+
+All three are async generators yielding (kind, text) pairs as the reply arrives,
+where kind is "thinking" or "text". Streaming is what lets the page show whether
+a slow call is working, and being async means that cancelling the request (the
+Stop button, or a closed tab) drops the connection to the provider too.
 """
 
+import json
 import re
 
 import anthropic
@@ -242,11 +248,12 @@ def parse_response(deck_id, text):
         change["owned"] = (owned or {}).get("n") or 0
 
         card = db.query_one(
-            "SELECT scryfall_id FROM cards WHERE name = ? COLLATE NOCASE "
+            "SELECT scryfall_id, image_normal FROM cards WHERE name = ? COLLATE NOCASE "
             "AND enriched = 1 LIMIT 1",
             (name,),
         )
         change["scryfall_id"] = card["scryfall_id"] if card else None
+        change["image"] = card["image_normal"] if card else None
 
         if change["action"] == "remove" and not change["found_in_deck"]:
             change["warning"] = "Not in this deck"
@@ -262,6 +269,94 @@ class ChatError(Exception):
     """A model call that failed for a reason worth putting in front of the player."""
 
 
+# How long a provider may send nothing at all before the call is abandoned. It
+# restarts with every chunk, so a long answer is never cut off for being long.
+SILENCE_LIMIT = 300
+
+
+def _error_detail(resp):
+    """The provider's own explanation, which Google can wrap in a list."""
+    try:
+        body = resp.json()
+        if isinstance(body, list):
+            body = body[0]
+        return body["error"]["message"]
+    except (ValueError, LookupError, TypeError):
+        return resp.reason_phrase or "no details given"
+
+
+async def _stream_openai(who, url, model, prompt, api_key=None):
+    """Stream a chat completion from any server speaking OpenAI's format."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+    }
+    wrote, reason, finished = False, None, False
+
+    try:
+        async with (
+            httpx.AsyncClient(timeout=httpx.Timeout(SILENCE_LIMIT, connect=20)) as client,
+            client.stream("POST", url, headers=headers, json=body) as resp,
+        ):
+            if not resp.is_success:
+                await resp.aread()
+                detail = _error_detail(resp)
+                if resp.status_code == 429:
+                    # Keep the provider's text: it says which limit was hit, and
+                    # a per-minute cap and a used-up daily quota call for very
+                    # different waits.
+                    raise ChatError(f"{who} rate or quota limit reached: {detail}")
+                raise ChatError(f"{who} returned {resp.status_code}: {detail}")
+
+            async for line in resp.aiter_lines():
+                if not line.startswith("data:"):
+                    continue
+                data = line[5:].strip()
+                if data == "[DONE]":
+                    finished = True
+                    break
+                chunk = json.loads(data)
+                if chunk.get("error"):
+                    error = chunk["error"]
+                    detail = error.get("message") if isinstance(error, dict) else error
+                    raise ChatError(f"{who} stopped with an error: {detail}")
+
+                choice = (chunk.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                reason = choice.get("finish_reason") or reason
+                # Not in OpenAI's spec, but Ollama, LM Studio and OpenRouter
+                # send reasoning under one of these names.
+                thinking = delta.get("reasoning_content") or delta.get("reasoning")
+                if isinstance(thinking, str):
+                    yield "thinking", thinking
+                if delta.get("content"):
+                    wrote = True
+                    yield "text", delta["content"]
+    except httpx.ConnectTimeout:
+        raise ChatError(f"Couldn't reach {who}. Check your connection.") from None
+    except httpx.TimeoutException:
+        raise ChatError(
+            f"{who} sent nothing for {SILENCE_LIMIT // 60} minutes, so the call was dropped."
+        ) from None
+    except httpx.TransportError:
+        raise ChatError(
+            f"The connection to {who} dropped partway through the reply." if wrote
+            else f"Couldn't reach {who}. Check your connection."
+        ) from None
+
+    if not wrote:
+        raise ChatError(f"{who} sent back an empty reply ({reason or 'no reason given'}).")
+    if reason == "length":
+        yield "text", (
+            f"\n\n[{who} hit its reply limit, so this is cut off. Ask for a "
+            "shorter answer, or fewer changes at a time.]"
+        )
+    elif not reason and not finished:
+        raise ChatError(f"{who} ended the reply early, so it may be incomplete.")
+
+
 def chat_local(prompt, endpoint, model, api_key=None):
     """Send the prompt to an OpenAI-compatible server.
 
@@ -271,20 +366,7 @@ def chat_local(prompt, endpoint, model, api_key=None):
     url = endpoint.rstrip("/")
     if not url.endswith("/chat/completions"):
         url = f"{url}/v1/chat/completions" if "/v1" not in url else f"{url}/chat/completions"
-
-    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    with httpx.Client(timeout=300, headers=headers) as client:
-        resp = client.post(
-            url,
-            json={
-                "model": model,
-                "messages": [{"role": "user", "content": prompt}],
-                "stream": False,
-            },
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        return data["choices"][0]["message"]["content"]
+    return _stream_openai(model, url, model, prompt, api_key)
 
 
 # ------------------------------------------------------------------ gemini
@@ -295,53 +377,9 @@ DEFAULT_GEMINI_MODEL = "gemini-helium"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 
 
-def _gemini_detail(resp):
-    """Google's own explanation of an error, which can arrive wrapped in a list."""
-    try:
-        body = resp.json()
-        if isinstance(body, list):
-            body = body[0]
-        return body["error"]["message"]
-    except (ValueError, LookupError, TypeError):
-        return resp.reason_phrase or "no details given"
-
-
-def chat_gemini(prompt, api_key, model=None):
+def chat_gemini(prompt, api_key, model):
     """Send the prompt to Gemini through its OpenAI-compatible endpoint."""
-    try:
-        resp = httpx.post(
-            GEMINI_URL,
-            headers={"Authorization": f"Bearer {api_key}"},
-            json={
-                "model": (model or "").strip() or DEFAULT_GEMINI_MODEL,
-                "messages": [{"role": "user", "content": prompt}],
-            },
-            timeout=300,
-        )
-    except httpx.TimeoutException:
-        raise ChatError("Gemini took too long to answer. Try again.") from None
-    except httpx.TransportError:
-        raise ChatError("Couldn't reach Gemini. Check your connection.") from None
-
-    if resp.status_code == 429:
-        # Keep Google's text: it says which limit was hit, and a per-minute cap
-        # and a used-up daily quota call for very different waits.
-        raise ChatError(f"Gemini rate or quota limit reached: {_gemini_detail(resp)}")
-    if not resp.is_success:
-        raise ChatError(f"Gemini returned {resp.status_code}: {_gemini_detail(resp)}")
-
-    choice = (resp.json().get("choices") or [{}])[0]
-    text = ((choice.get("message") or {}).get("content") or "").strip()
-    reason = choice.get("finish_reason")
-
-    if not text:
-        raise ChatError(f"Gemini sent back an empty reply ({reason or 'no reason given'}).")
-    if reason == "length":
-        text += (
-            "\n\n[Gemini hit its reply limit, so this is cut off. Ask for a "
-            "shorter answer, or fewer changes at a time.]"
-        )
-    return text
+    return _stream_openai("Gemini", GEMINI_URL, model, prompt, api_key)
 
 
 # ------------------------------------------------------------------ claude
@@ -365,20 +403,35 @@ def _api_detail(exc):
     return getattr(exc, "message", None) or str(exc)
 
 
-def chat_claude(prompt, api_key, model=None):
-    """Send the prompt straight to Claude and hand back the text of the reply."""
-    client = anthropic.Anthropic(api_key=api_key)
-
+async def chat_claude(prompt, api_key, model):
+    """Send the prompt straight to Claude and stream the reply back."""
+    wrote = False
     try:
         # `thinking` is deliberately left unset. Claude Opus 5 reasons
         # adaptively by default, which is what this wants, and spelling it out
         # would reject any older model someone types into the model box.
-        with client.messages.stream(
-            model=(model or "").strip() or DEFAULT_CLAUDE_MODEL,
-            max_tokens=CLAUDE_MAX_TOKENS,
-            messages=[{"role": "user", "content": prompt}],
-        ) as stream:
-            message = stream.get_final_message()
+        async with (
+            anthropic.AsyncAnthropic(api_key=api_key) as client,
+            client.messages.stream(
+                model=model,
+                max_tokens=CLAUDE_MAX_TOKENS,
+                messages=[{"role": "user", "content": prompt}],
+            ) as stream,
+        ):
+            async for event in stream:
+                if event.type == "content_block_start":
+                    if event.content_block.type == "thinking":
+                        # The thinking text itself can be withheld, so the block
+                        # opening is the dependable sign that it has started.
+                        yield "thinking", ""
+                    elif event.content_block.type == "text" and wrote:
+                        yield "text", "\n"
+                elif event.type == "thinking":
+                    yield "thinking", event.thinking
+                elif event.type == "text" and event.text:
+                    wrote = True
+                    yield "text", event.text
+            message = await stream.get_final_message()
     except anthropic.AuthenticationError:
         raise ChatError("Claude rejected that API key.") from None
     except anthropic.PermissionDeniedError:
@@ -390,15 +443,12 @@ def chat_claude(prompt, api_key, model=None):
     except anthropic.APIStatusError as exc:
         raise ChatError(f"Claude returned {exc.status_code}: {_api_detail(exc)}") from None
 
-    text = "\n".join(b.text for b in message.content if b.type == "text").strip()
-
     if message.stop_reason == "refusal":
         raise ChatError("Claude declined to answer that one.")
-    if not text:
+    if not wrote:
         raise ChatError("Claude sent back an empty reply.")
     if message.stop_reason == "max_tokens":
-        text += (
+        yield "text", (
             f"\n\n[Claude hit the {CLAUDE_MAX_TOKENS:,}-token reply limit, so this is "
             f"cut off. Ask for a shorter answer, or fewer changes at a time.]"
         )
-    return text

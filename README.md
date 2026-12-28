@@ -116,7 +116,8 @@ legalities for thousands of cards to get the same numbers.
 **Deck Lab** — Builds a prompt containing a deck plus the relevant parts of the
 collection, split into cards legal in the commander's colours and cards that
 are not. Paste it into Claude, paste the reply back, and suggested swaps become
-changes you can apply. Every suggestion is checked against what you own first.
+changes you can apply. Every suggestion is checked against what you own first, and
+hovering over one shows the card.
 
 The copy-paste step is optional. Put a key in **Settings** and the app makes
 the call itself, filling in the reply and the suggested changes:
@@ -134,6 +135,10 @@ the call itself, filling in the reply and the suggested changes:
 - **Local or OpenAI-compatible endpoint** — Ollama, LM Studio, or llama.cpp on
   your own machine need no key. A hosted OpenAI-compatible service works through
   the same fields with a key added.
+
+While a call runs, a status line under the toolbar shows how long it has been
+going and whether the model is waiting, thinking or writing. The reply appears in
+step 2 as it is written. **Stop** cancels the call, and any error stays on screen.
 
 Keys are stored in your own database alongside everything else, and are never
 sent back to the browser — the Settings form reports only whether one is saved,

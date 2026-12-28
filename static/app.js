@@ -7,6 +7,7 @@ const state = {
   collOffset: 0,
   collColors: new Set(),
   labChanges: [],
+  labCall: null,
   comboOpts: [],
   comboCursor: -1,
   comboPick: null,
@@ -1518,6 +1519,9 @@ Deck
     localBtn.title = settings.local_endpoint
       ? `Send this prompt to ${settings.local_endpoint}`
       : 'Set a model endpoint in Settings to ask directly';
+
+    // Coming back to this page mid-call must not unlock the buttons.
+    if (state.labCall) this.lockLab(true);
   },
 
   async labDeckChanged() {
@@ -1568,20 +1572,33 @@ Deck
     }
   },
 
-  // Every direct-model button does the same dance: lock the button so a slow
-  // answer can't be asked for twice, drop the reply in, and read the
-  // suggestions straight out of it.
-  async askModel(path, btnId, busyLabel) {
+  // Every direct-model button does the same dance: lock the buttons so a slow
+  // answer can't be asked for twice, write the reply into step 2 as it arrives,
+  // and read the suggestions straight out of it. The status line stays put
+  // afterwards, so a failure can still be read after its toast has gone.
+  async askModel(path) {
+    if (state.labCall) return;
     const deckId = +document.getElementById('labDeck').value;
     if (!deckId) return toast('Pick a deck first', true);
 
-    const btn = document.getElementById(btnId);
-    const label = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = busyLabel;
+    const now = Date.now();
+    const call = {
+      abort: new AbortController(), phase: 'building', model: '',
+      chars: 0, sent: 0, started: now, heard: now,
+    };
+    state.labCall = call;
+    this.lockLab(true);
+    this.drawLabCall();
+    const timer = setInterval(() => this.drawLabCall(), 1000);
+    const took = () => this.elapsed(Date.now() - call.started);
+
+    const box = document.getElementById('labResponse');
+    let reply = '';
     try {
-      const r = await api(path, {
+      const res = await fetch(path, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: call.abort.signal,
         body: JSON.stringify({
           deck_id: deckId,
           question: document.getElementById('labQuestion').value,
@@ -1589,30 +1606,123 @@ Deck
           include_offcolor: document.getElementById('labIncludeOff').checked,
         }),
       });
-      document.getElementById('labPrompt').value = r.prompt;
-      document.getElementById('promptSize').textContent =
-        `${r.prompt.length.toLocaleString()} characters`;
-      document.getElementById('labResponse').value = r.response;
-      this.parseResponse();
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.detail || `Request failed (${res.status})`);
+      }
+
+      await this.readLines(res, (msg) => {
+        call.heard = Date.now();
+        if (msg.type === 'error') throw new Error(msg.detail);
+        if (msg.type === 'start') {
+          call.phase = 'waiting';
+          call.model = msg.model;
+          call.sent = msg.prompt.length;
+          document.getElementById('labPrompt').value = msg.prompt;
+          document.getElementById('promptSize').textContent =
+            `${call.sent.toLocaleString()} characters`;
+        } else if (msg.type === 'thinking') {
+          call.phase = 'thinking';
+        } else if (msg.type === 'text') {
+          // Suggestions left from an earlier reply don't belong under this one.
+          if (!reply) { document.getElementById('labChanges').innerHTML = ''; this.hidePeek(); }
+          call.phase = 'writing';
+          reply += msg.text;
+          call.chars = reply.length;
+          // Follow the text down, unless they've scrolled up to read.
+          const follow = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+          box.value = reply;
+          if (follow) box.scrollTop = box.scrollHeight;
+        } else if (msg.type === 'done') {
+          call.phase = 'done';
+        }
+        this.drawLabCall();
+      });
+      if (call.phase !== 'done') throw new Error('Deck Manager stopped before the reply finished.');
+
+      const time = took();
+      await this.parseResponse();
+      const n = state.labChanges.length;
+      this.labStatus('good', `${call.model} answered in ${time}. The reply is in step 2, with ${
+        n ? `${n} suggested change${n === 1 ? '' : 's'} below it` : 'no swaps to apply'}.`);
+      toast(`${call.model} answered`);
     } catch (e) {
-      toast(e.message, true);
+      const partial = reply ? ' What arrived so far is in step 2.' : '';
+      if (call.abort.signal.aborted) {
+        this.labStatus('', `Stopped after ${took()}.${partial}`);
+      } else {
+        const why = e instanceof TypeError ? 'Lost contact with Deck Manager. Is it still running?' : e.message;
+        this.labStatus('bad', `Failed after ${took()}: ${why}${partial}`);
+        toast(why, true);
+      }
     } finally {
-      btn.disabled = false;
-      btn.textContent = label;
+      clearInterval(timer);
+      state.labCall = null;
+      this.lockLab(false);
+      this.loadLab();
     }
   },
 
-  labClaude() {
-    return this.askModel('/api/lab/claude', 'labClaudeBtn', 'Asking Claude…');
+  // One JSON object per line; a network chunk can end in the middle of one.
+  async readLines(res, onLine) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop();
+      for (const line of lines) if (line) onLine(JSON.parse(line));
+    }
   },
 
-  labGemini() {
-    return this.askModel('/api/lab/gemini', 'labGeminiBtn', 'Asking Gemini…');
+  // The deck is locked too: suggestions are checked against whichever deck is
+  // picked when the reply lands.
+  lockLab(on) {
+    for (const id of ['labDeck', 'labClaudeBtn', 'labGeminiBtn', 'labLocalBtn']) {
+      document.getElementById(id).disabled = on;
+    }
+    document.getElementById('labStop').classList.toggle('hidden', !on);
   },
 
-  labLocal() {
-    return this.askModel('/api/lab/local', 'labLocalBtn', 'Thinking…');
+  elapsed(ms) {
+    const s = Math.floor(ms / 1000);
+    return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
   },
+
+  drawLabCall() {
+    const c = state.labCall;
+    if (!c || c.phase === 'done') return;
+    const quiet = Date.now() - c.heard;
+    let text = {
+      building: 'Building the prompt…',
+      waiting: `Sent ${c.sent.toLocaleString()} characters to ${c.model}. Waiting for its first words, which will appear in step 2.`,
+      thinking: `${c.model} is thinking. The reply will appear in step 2.`,
+      writing: `${c.model} is writing in step 2: ${c.chars.toLocaleString()} characters so far.`,
+    }[c.phase];
+    if (c.phase === 'waiting' && quiet > 30000) {
+      text += ' Still connected; big prompts can take a few minutes.';
+    } else if (c.phase !== 'waiting' && quiet > 15000) {
+      text += ` Nothing new for ${this.elapsed(quiet)}.`;
+    }
+    this.labStatus('busy', text, this.elapsed(Date.now() - c.started));
+  },
+
+  labStatus(kind, text, time = '') {
+    document.getElementById('labStatus').className = `lab-status mb ${kind}`;
+    // Only touched when it changes, so a screen reader isn't interrupted every second.
+    const msg = document.getElementById('labStatusText');
+    if (msg.textContent !== text) msg.textContent = text;
+    document.getElementById('labStatusTime').textContent = time;
+  },
+
+  labStop() { state.labCall?.abort.abort(); },
+
+  labClaude() { return this.askModel('/api/lab/claude'); },
+  labGemini() { return this.askModel('/api/lab/gemini'); },
+  labLocal() { return this.askModel('/api/lab/local'); },
 
   async parseResponse() {
     const deckId = +document.getElementById('labDeck').value;
@@ -1627,20 +1737,48 @@ Deck
 
     if (!r.changes.length) {
       host.innerHTML = `<div class="empty small">
-        <p>No swaps found. Ask Claude to list changes in a <code>swaps</code> block.</p></div>`;
+        <p>No swaps found. Ask for changes in a <code>swaps</code> block.</p></div>`;
       return;
     }
 
     host.innerHTML = `
       <div class="section-head"><h4>Suggested changes</h4><span class="n">${r.changes.length}</span></div>
-      ${r.changes.map((c, i) => `<div class="change-row ${c.action}">
+      ${r.changes.map((c, i) => `<div class="change-row ${c.action}"
+          onmouseenter="ui.peekChange(${i}, this)" onmouseleave="ui.hidePeek()">
         <input type="checkbox" checked data-i="${i}" style="width:auto" class="chg">
         <span class="op">${c.action === 'add' ? '+' : '−'}</span>
-        <span class="nm">${esc(c.name)}</span>
+        <span class="nm" tabindex="0" onfocus="ui.peekChange(${i}, this.parentElement)"
+          onblur="ui.hidePeek()">${esc(c.name)}</span>
         ${c.warning ? `<span class="warn">${esc(c.warning)}</span>` : ''}
       </div>`).join('')}
       <button class="btn primary mt" onclick="ui.applyChanges()">Apply selected</button>`;
   },
+
+  // Shows the card beside a suggestion. One the app has never looked up, which
+  // is usual for cards you don't own, has its picture fetched by name instead.
+  peekChange(i, row) {
+    this.hidePeek();
+    const c = state.labChanges[i];
+    const el = document.createElement('div');
+    el.id = 'cardPeek';
+    el.className = 'card-peek';
+    el.textContent = 'Loading card…';
+    const img = new Image();
+    img.alt = c.name;
+    img.onload = () => el.replaceChildren(img);
+    img.onerror = () => { el.textContent = `No picture found for ${c.name}`; };
+    img.src = c.image || 'https://api.scryfall.com/cards/named?format=image&version=normal&exact='
+      + encodeURIComponent(c.name);
+    document.body.appendChild(el);
+
+    // Left of the list, where there's room; over it on a narrow window.
+    const r = row.getBoundingClientRect();
+    const { offsetWidth: w, offsetHeight: h } = el;
+    el.style.left = `${r.left >= w + 20 ? r.left - w - 12 : innerWidth - w - 12}px`;
+    el.style.top = `${Math.max(12, Math.min(r.top + r.height / 2 - h / 2, innerHeight - h - 12))}px`;
+  },
+
+  hidePeek() { document.getElementById('cardPeek')?.remove(); },
 
   async applyChanges() {
     const picked = [...document.querySelectorAll('.chg:checked')]

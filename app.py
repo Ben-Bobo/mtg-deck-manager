@@ -1517,6 +1517,35 @@ def _chat_prompt(payload: ChatIn):
     return prompt
 
 
+def _stream_chat(prompt, model, reply):
+    """Relay a model's reply to the page as it arrives, one JSON object a line.
+
+    The first line goes out before the provider has answered, so the page can
+    tell "sent and waiting" from "still building the prompt". By the time
+    anything fails the response has already started, so failures travel as a
+    line too rather than as a status code.
+    """
+    async def lines():
+        yield {"type": "start", "prompt": prompt, "model": model}
+        try:
+            async for kind, text in reply:
+                yield {"type": kind, "text": text}
+        except lab.ChatError as exc:
+            yield {"type": "error", "detail": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - never take the app down over a reply
+            yield {"type": "error", "detail": f"The call to {model} failed: {exc}"}
+        else:
+            yield {"type": "done"}
+
+    async def encoded():
+        async for line in lines():
+            yield json.dumps(line) + "\n"
+
+    return StreamingResponse(
+        encoded(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache"},
+    )
+
+
 @app.post("/api/lab/claude")
 def lab_claude(payload: ChatIn):
     """Ask Claude directly, using the key saved in Settings."""
@@ -1525,13 +1554,8 @@ def lab_claude(payload: ChatIn):
         raise HTTPException(400, "Add your Claude API key in Settings first.")
 
     prompt = _chat_prompt(payload)
-    try:
-        reply = lab.chat_claude(prompt, api_key, db.get_setting("claude_model"))
-    except lab.ChatError as exc:
-        raise HTTPException(502, str(exc)) from exc
-    except Exception as exc:  # noqa: BLE001 - never take the app down over a reply
-        raise HTTPException(502, f"The Claude call failed: {exc}") from exc
-    return {"response": reply, "prompt": prompt}
+    model = (db.get_setting("claude_model") or "").strip() or lab.DEFAULT_CLAUDE_MODEL
+    return _stream_chat(prompt, model, lab.chat_claude(prompt, api_key, model))
 
 
 @app.post("/api/lab/gemini")
@@ -1542,13 +1566,8 @@ def lab_gemini(payload: ChatIn):
         raise HTTPException(400, "Add your Gemini API key in Settings first.")
 
     prompt = _chat_prompt(payload)
-    try:
-        reply = lab.chat_gemini(prompt, api_key, db.get_setting("gemini_model"))
-    except lab.ChatError as exc:
-        raise HTTPException(502, str(exc)) from exc
-    except Exception as exc:  # noqa: BLE001 - never take the app down over a reply
-        raise HTTPException(502, f"The Gemini call failed: {exc}") from exc
-    return {"response": reply, "prompt": prompt}
+    model = (db.get_setting("gemini_model") or "").strip() or lab.DEFAULT_GEMINI_MODEL
+    return _stream_chat(prompt, model, lab.chat_gemini(prompt, api_key, model))
 
 
 @app.post("/api/lab/local")
@@ -1560,11 +1579,10 @@ def lab_local(payload: ChatIn):
             400, "Set a local model endpoint and name in Settings first."
         )
     prompt = _chat_prompt(payload)
-    try:
-        reply = lab.chat_local(prompt, endpoint, model, db.get_setting("local_api_key"))
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(502, f"The local model didn't respond: {exc}") from exc
-    return {"response": reply, "prompt": prompt}
+    return _stream_chat(
+        prompt, model,
+        lab.chat_local(prompt, endpoint, model, db.get_setting("local_api_key")),
+    )
 
 
 # ------------------------------------------------------------------ plumbing

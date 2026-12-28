@@ -242,6 +242,13 @@
         <button class="btn" id="labLocalBtn" onclick="ui.labLocal()">Ask local model</button>
       </div>
 
+      <div id="labStatus" class="lab-status mb hidden">
+        <i class="dot"></i>
+        <span class="grow" id="labStatusText" role="status"></span>
+        <span class="time" id="labStatusTime"></span>
+        <button class="btn small hidden" id="labStop" onclick="ui.labStop()">Stop</button>
+      </div>
+
       <div class="lab-grid">
         <div class="panel">
           <div class="step"><span class="num">1</span><h4>Ask a question</h4></div>
@@ -261,9 +268,9 @@
         </div>
 
         <div class="panel">
-          <div class="step"><span class="num">2</span><h4>Paste Claude's reply</h4></div>
+          <div class="step"><span class="num">2</span><h4>Read the reply</h4></div>
           <textarea id="labResponse" rows="15"
-                    placeholder="Paste the whole reply here. Any swaps block gets turned into changes you can apply."></textarea>
+                    placeholder="Replies from the Ask buttons appear here as they're written. If you copied the prompt elsewhere, paste the whole reply here. Any swaps block gets turned into changes you can apply."></textarea>
           <div class="row mt">
             <button class="btn primary" onclick="ui.parseResponse()">Read suggestions</button>
             <button class="btn" onclick="ui.saveNote()">Save to deck</button>
