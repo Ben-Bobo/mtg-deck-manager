@@ -1,16 +1,22 @@
 """Local web server for the MTG collection and deck manager."""
 
 import asyncio
+import csv
+import io
 import json
 import re
+import sqlite3
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (FileResponse, PlainTextResponse, Response,
+                               StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 import db
 import importer
@@ -21,6 +27,15 @@ import updates
 
 BASE = Path(__file__).parent
 app = FastAPI(title="Deck Manager")
+
+# A maybeboard card is a candidate, not part of the deck. It lives in the same
+# table so it keeps its printing and quantity, but it is excluded everywhere
+# the question is "what is in this deck": size, stats, legality, exports, the
+# buy list, and which copies you have committed. One spelling, used by every
+# query that has to make that distinction.
+MAYBE = "maybe"
+NOT_MAYBE = "COALESCE(dc.category, '') != 'maybe'"
+NOT_MAYBE_BARE = "COALESCE(category, '') != 'maybe'"
 
 
 @app.on_event("startup")
@@ -92,8 +107,9 @@ def collection(q: str = "", color: str = "", type_filter: str = "",
 
     # Attach every deck each printing appears in.
     assignments = db.query(
-        """SELECT dc.scryfall_id, d.id AS deck_id, d.name AS deck_name, dc.quantity
-           FROM deck_cards dc JOIN decks d ON d.id = dc.deck_id"""
+        f"""SELECT dc.scryfall_id, d.id AS deck_id, d.name AS deck_name, dc.quantity
+            FROM deck_cards dc JOIN decks d ON d.id = dc.deck_id
+            WHERE {NOT_MAYBE}"""
     )
     by_card = {}
     for a in assignments:
@@ -132,7 +148,8 @@ def card_detail(scryfall_id: str):
         (scryfall_id,),
     )
     card["decks"] = db.query(
-        """SELECT d.id, d.name, dc.quantity, dc.is_commander
+        """SELECT d.id, d.name, dc.quantity, dc.is_commander,
+                  COALESCE(dc.category, '') AS category
            FROM deck_cards dc JOIN decks d ON d.id = dc.deck_id
            WHERE dc.scryfall_id = ?""",
         (scryfall_id,),
@@ -157,28 +174,51 @@ class DeckPatch(BaseModel):
 class CardIn(BaseModel):
     scryfall_id: str | None = None
     name: str | None = None
-    quantity: int = 1
+    # None, not 1: update_card tests `is not None` to decide whether to touch
+    # the quantity, so a default of 1 would make every PATCH that meant to set
+    # something else -- the maybeboard flag, the commander -- silently reset
+    # the count to a single copy.
+    quantity: int | None = None
     is_commander: bool = False
-    category: str = ""
+    category: str | None = None
+
+
+# Scryfall serves every crop of a printing from one path with only the size
+# segment swapped: .../normal/front/a/b/id.jpg -> .../art_crop/front/a/b/id.jpg.
+# art_crop is the illustration alone, with no frame or text box, which is what
+# the deck tiles want behind their titles. Nothing caches that URL, so it is
+# derived here; the tiles fall back to the card image and then to no background
+# at all, so a change in Scryfall's layout costs a backdrop, not a deck list.
+def _art_crop(*urls):
+    for url in urls:
+        for size in ("/normal/", "/small/", "/large/"):
+            if url and size in url:
+                return url.replace(size, "/art_crop/", 1)
+    return None
 
 
 @app.get("/api/decks")
 def list_decks():
     decks = db.query(
-        """SELECT d.*,
-                  (SELECT COALESCE(SUM(quantity), 0) FROM deck_cards
-                   WHERE deck_id = d.id) AS card_count
-           FROM decks d ORDER BY d.name"""
+        f"""SELECT d.*,
+                   (SELECT COALESCE(SUM(dc.quantity), 0) FROM deck_cards dc
+                    WHERE dc.deck_id = d.id AND {NOT_MAYBE}) AS card_count,
+                   (SELECT COALESCE(SUM(dc.quantity), 0) FROM deck_cards dc
+                    WHERE dc.deck_id = d.id AND NOT ({NOT_MAYBE})) AS maybe_count
+            FROM decks d ORDER BY d.name"""
     )
     for deck in decks:
         commander = db.query_one(
-            """SELECT dc.name, c.color_identity, c.image_small
+            """SELECT dc.name, c.color_identity, c.image_small, c.image_normal
                FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
                WHERE dc.deck_id = ? AND dc.is_commander = 1 LIMIT 1""",
             (deck["id"],),
         )
         deck["commander"] = commander["name"] if commander else None
         deck["commander_art"] = commander["image_small"] if commander else None
+        deck["commander_art_crop"] = _art_crop(
+            commander["image_normal"], commander["image_small"]
+        ) if commander else None
         deck["color_identity"] = (
             db.jload(commander["color_identity"], []) if commander else []
         )
@@ -222,12 +262,16 @@ def get_deck(deck_id: int):
         card["color_identity"] = db.jload(card["color_identity"], [])
         # Flag cards this deck shares with another deck.
         card["also_in"] = db.query(
-            """SELECT d.name, d.id FROM deck_cards dc JOIN decks d ON d.id = dc.deck_id
-               WHERE dc.scryfall_id = ? AND dc.deck_id != ?""",
+            f"""SELECT d.name, d.id FROM deck_cards dc JOIN decks d ON d.id = dc.deck_id
+                WHERE dc.scryfall_id = ? AND dc.deck_id != ? AND {NOT_MAYBE}""",
             (card["scryfall_id"], deck_id),
         )
-    deck["cards"] = cards
-    deck["stats"] = _stats(cards)
+
+    # The maybeboard travels with the deck but is counted separately -- the
+    # stats, the 100-card target and the legality check are all about the deck.
+    deck["cards"] = [c for c in cards if (c.get("category") or "") != MAYBE]
+    deck["maybeboard"] = [c for c in cards if (c.get("category") or "") == MAYBE]
+    deck["stats"] = _stats(deck["cards"])
     return deck
 
 
@@ -332,6 +376,99 @@ def copy_deck(deck_id: int):
     return {"id": new_id, "name": name}
 
 
+# How many snapshots to keep per deck. Enough to walk back a bad session,
+# few enough that the database doesn't grow a history nobody reads.
+KEEP_VERSIONS = 12
+
+
+def snapshot_deck(deck_id, label):
+    """Record the current decklist so a bulk change can be undone.
+
+    Called before anything that rewrites many rows at once -- applying Deck Lab
+    suggestions, pasting a list, restoring an older version. Single-card edits
+    aren't snapshotted: they're already one click to reverse, and snapshotting
+    each one would push the useful versions off the end of the list.
+    """
+    cards = db.query(
+        """SELECT scryfall_id, name, quantity, is_commander,
+                  COALESCE(category, '') AS category
+           FROM deck_cards WHERE deck_id = ?""",
+        (deck_id,),
+    )
+    if not cards:
+        # Nothing to go back to; don't spend a slot recording an empty deck.
+        return None
+
+    cur = db.execute(
+        "INSERT INTO deck_versions (deck_id, label, card_count, cards) VALUES (?,?,?,?)",
+        (deck_id, label, sum(c["quantity"] for c in cards), json.dumps(cards)),
+    )
+    db.execute(
+        """DELETE FROM deck_versions
+           WHERE deck_id = ? AND id NOT IN (
+             SELECT id FROM deck_versions WHERE deck_id = ? ORDER BY id DESC LIMIT ?
+           )""",
+        (deck_id, deck_id, KEEP_VERSIONS),
+    )
+    return cur.lastrowid
+
+
+@app.get("/api/decks/{deck_id}/versions")
+def list_versions(deck_id: int):
+    return db.query(
+        """SELECT id, label, card_count, created_at FROM deck_versions
+           WHERE deck_id = ? ORDER BY id DESC""",
+        (deck_id,),
+    )
+
+
+@app.post("/api/decks/{deck_id}/versions")
+def save_version(deck_id: int, payload: dict | None = None):
+    """Keep a checkpoint of the deck as it stands right now."""
+    if not db.query_one("SELECT 1 FROM decks WHERE id = ?", (deck_id,)):
+        raise HTTPException(404, "No deck with that id.")
+    label = ((payload or {}).get("label") or "").strip() or "manual checkpoint"
+    version_id = snapshot_deck(deck_id, label)
+    if version_id is None:
+        raise HTTPException(400, "This deck is empty, so there's nothing to save.")
+    return {"id": version_id}
+
+
+@app.post("/api/decks/{deck_id}/versions/{version_id}/restore")
+def restore_version(deck_id: int, version_id: int):
+    row = db.query_one(
+        "SELECT * FROM deck_versions WHERE id = ? AND deck_id = ?",
+        (version_id, deck_id),
+    )
+    if not row:
+        raise HTTPException(404, "No such version of this deck.")
+
+    # Restoring is itself a bulk rewrite, so snapshot first: picking the wrong
+    # version would otherwise be the one change with no way back from it.
+    snapshot_deck(deck_id, "before restore")
+
+    cards = db.jload(row["cards"], [])
+    db.execute("DELETE FROM deck_cards WHERE deck_id = ?", (deck_id,))
+    for card in cards:
+        db.execute(
+            """INSERT INTO deck_cards (deck_id, scryfall_id, name, quantity,
+                                       is_commander, category)
+               VALUES (?,?,?,?,?,?)""",
+            (deck_id, card["scryfall_id"], card["name"], card["quantity"],
+             card.get("is_commander") or 0, card.get("category") or ""),
+        )
+    db.execute("UPDATE decks SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+               (deck_id,))
+    return {"restored": len(cards), "label": row["label"]}
+
+
+@app.delete("/api/decks/{deck_id}/versions/{version_id}")
+def delete_version(deck_id: int, version_id: int):
+    db.execute("DELETE FROM deck_versions WHERE id = ? AND deck_id = ?",
+               (version_id, deck_id))
+    return {"ok": True}
+
+
 @app.post("/api/decks/{deck_id}/cards")
 def add_card(deck_id: int, payload: CardIn):
     scryfall_id = payload.scryfall_id
@@ -347,7 +484,8 @@ def add_card(deck_id: int, payload: CardIn):
                       SUM(ci.quantity) AS owned,
                       SUM(ci.quantity) - COALESCE(
                         (SELECT SUM(dc.quantity) FROM deck_cards dc
-                         WHERE dc.scryfall_id = c.scryfall_id), 0) AS free
+                         WHERE dc.scryfall_id = c.scryfall_id
+                           AND COALESCE(dc.category, '') != 'maybe'), 0) AS free
                FROM cards c
                JOIN collection_items ci ON ci.scryfall_id = c.scryfall_id
                WHERE c.name = ? COLLATE NOCASE
@@ -392,8 +530,8 @@ def add_card(deck_id: int, payload: CardIn):
            ON CONFLICT(deck_id, scryfall_id) DO UPDATE SET
              quantity = quantity + excluded.quantity,
              is_commander = excluded.is_commander""",
-        (deck_id, scryfall_id, name, payload.quantity,
-         int(payload.is_commander), payload.category),
+        (deck_id, scryfall_id, name, payload.quantity or 1,
+         int(payload.is_commander), payload.category or ""),
     )
     db.execute("UPDATE decks SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                (deck_id,))
@@ -421,6 +559,12 @@ def update_card(deck_id: int, scryfall_id: str, payload: CardIn):
                    WHERE deck_id = ? AND scryfall_id = ?""",
                 (payload.quantity, deck_id, scryfall_id),
             )
+    if payload.category is not None:
+        # '' puts a card in the deck, 'maybe' moves it to the maybeboard.
+        db.execute(
+            "UPDATE deck_cards SET category = ? WHERE deck_id = ? AND scryfall_id = ?",
+            (payload.category, deck_id, scryfall_id),
+        )
     db.execute("UPDATE decks SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
                (deck_id,))
     return {"ok": True}
@@ -489,6 +633,8 @@ def bulk_add(deck_id: int, payload: BulkIn):
     if not entries:
         raise HTTPException(400, "Couldn't find any card lines in that text.")
 
+    snapshot_deck(deck_id, "before pasted list" + (" (replace)" if payload.replace else ""))
+
     if payload.replace:
         db.execute("DELETE FROM deck_cards WHERE deck_id = ?", (deck_id,))
 
@@ -517,6 +663,89 @@ def bulk_add(deck_id: int, payload: BulkIn):
     }
 
 
+@app.get("/api/collection/export")
+def export_collection():
+    """Every physical copy as CSV, in the column order ManaBox exports.
+
+    Matching that shape means the file can be imported straight back into this
+    app. Binder Type isn't stored per item, so it's reconstructed from the
+    decks that came from binders -- without it a re-import would land the whole
+    collection in one undifferentiated pile.
+    """
+    deck_binders = {
+        r["name"] for r in db.query("SELECT name FROM decks WHERE source = 'manabox'")
+    }
+    rows = db.query(
+        """SELECT ci.binder_name, ci.name, ci.set_code, ci.collector_number,
+                  ci.foil, ci.quantity, ci.scryfall_id, ci.purchase_price,
+                  ci.condition, ci.language, ci.added, c.rarity
+           FROM collection_items ci
+           LEFT JOIN cards c ON c.scryfall_id = ci.scryfall_id
+           ORDER BY ci.binder_name, ci.name"""
+    )
+
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow([
+        "Binder Name", "Binder Type", "Name", "Set code", "Collector number",
+        "Foil", "Rarity", "Quantity", "Scryfall ID", "Purchase price",
+        "Condition", "Language", "Added",
+    ])
+    for r in rows:
+        binder = r["binder_name"] or "Unsorted"
+        writer.writerow([
+            binder,
+            "deck" if binder in deck_binders else "",
+            r["name"],
+            r["set_code"] or "",
+            r["collector_number"] or "",
+            r["foil"] or "normal",
+            r["rarity"] or "",
+            r["quantity"],
+            r["scryfall_id"],
+            "" if r["purchase_price"] is None else r["purchase_price"],
+            r["condition"] or "",
+            r["language"] or "en",
+            r["added"] or "",
+        ])
+
+    stamp = time.strftime("%Y%m%d")
+    return Response(
+        buf.getvalue(),
+        media_type="text/csv",
+        headers={
+            "Content-Disposition": f'attachment; filename="collection-{stamp}.csv"'
+        },
+    )
+
+
+@app.get("/api/backup")
+def backup_db():
+    """Download a consistent copy of the whole database.
+
+    Copying the file directly is not safe while the app is running: with WAL
+    journalling the newest committed pages can still be in collection.db-wal,
+    so a plain copy can arrive missing the last changes. SQLite's own backup
+    API takes a proper snapshot of a live database, so that is what gets sent.
+    """
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = Path(tempfile.gettempdir()) / f"DeckManager-{stamp}.db"
+
+    dest = sqlite3.connect(target)
+    try:
+        db.get_conn().backup(dest)
+    finally:
+        dest.close()
+
+    return FileResponse(
+        target,
+        filename=f"DeckManager-{stamp}.db",
+        media_type="application/octet-stream",
+        # The temp copy exists only to be sent; drop it once it has been.
+        background=BackgroundTask(lambda: target.unlink(missing_ok=True)),
+    )
+
+
 @app.get("/api/collection/stats")
 def collection_stats():
     """Everything worth knowing about the collection as a whole."""
@@ -537,10 +766,13 @@ def collection_stats():
                FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id"""
         ), 2),
         "decks": scalar("SELECT COUNT(*) FROM decks"),
-        "assigned": scalar("SELECT SUM(quantity) FROM deck_cards"),
+        "assigned": scalar(
+            f"SELECT SUM(quantity) FROM deck_cards WHERE {NOT_MAYBE_BARE}"
+        ),
         "unenriched": scalar("SELECT COUNT(*) FROM cards WHERE enriched = 0"),
     }
     totals["unassigned"] = max(0, totals["copies"] - totals["assigned"])
+    totals.update(prices_as_of())
 
     # Colour identity across owned copies. A gold card counts once per colour.
     colors = {c: 0 for c in "WUBRG"}
@@ -612,7 +844,9 @@ def collection_stats():
     idle_value = round(scalar(
         """SELECT SUM(CAST(c.price_usd AS REAL) * ci.quantity)
            FROM collection_items ci JOIN cards c ON c.scryfall_id = ci.scryfall_id
-           WHERE ci.scryfall_id NOT IN (SELECT scryfall_id FROM deck_cards)"""
+           WHERE ci.scryfall_id NOT IN (
+             SELECT scryfall_id FROM deck_cards WHERE COALESCE(category, '') != 'maybe'
+           )"""
     ), 2)
 
     return {
@@ -631,9 +865,10 @@ def collection_stats():
         "duplicates": duplicates,
         "idle_value": idle_value,
         "decks": db.query(
-            """SELECT d.name, COALESCE(SUM(dc.quantity), 0) AS n
-               FROM decks d LEFT JOIN deck_cards dc ON dc.deck_id = d.id
-               GROUP BY d.id ORDER BY n DESC"""
+            f"""SELECT d.name, COALESCE(SUM(dc.quantity), 0) AS n
+                FROM decks d LEFT JOIN deck_cards dc
+                  ON dc.deck_id = d.id AND {NOT_MAYBE}
+                GROUP BY d.id ORDER BY n DESC"""
         ),
     }
 
@@ -734,11 +969,11 @@ def deck_legality(deck_id: int):
     identity = set(db.jload(commander["color_identity"], []))
 
     cards = db.query(
-        """SELECT dc.scryfall_id, dc.quantity, dc.is_commander,
-                  COALESCE(c.name, dc.name) AS name,
-                  c.color_identity, c.mana_cost, c.type_line, c.enriched
-           FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
-           WHERE dc.deck_id = ?""",
+        f"""SELECT dc.scryfall_id, dc.quantity, dc.is_commander,
+                   COALESCE(c.name, dc.name) AS name,
+                   c.color_identity, c.mana_cost, c.type_line, c.enriched
+            FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+            WHERE dc.deck_id = ? AND {NOT_MAYBE}""",
         (deck_id,),
     )
 
@@ -777,9 +1012,10 @@ def deck_legality(deck_id: int):
 @app.get("/api/decks/{deck_id}/export", response_class=PlainTextResponse)
 def export_deck(deck_id: int):
     cards = db.query(
-        """SELECT dc.quantity, COALESCE(c.name, dc.name) AS name, dc.is_commander
-           FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
-           WHERE dc.deck_id = ? ORDER BY dc.is_commander DESC, name""",
+        f"""SELECT dc.quantity, COALESCE(c.name, dc.name) AS name, dc.is_commander
+            FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
+            WHERE dc.deck_id = ? AND {NOT_MAYBE}
+            ORDER BY dc.is_commander DESC, name""",
         (deck_id,),
     )
     lines = []
@@ -822,7 +1058,7 @@ def deck_missing(deck_id: int, include_basics: bool = False):
                   MAX(c.image_small) AS image_small,
                   MAX(dc.is_commander) AS is_commander
            FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
-           WHERE dc.deck_id = ?
+           WHERE dc.deck_id = ? AND COALESCE(dc.category, '') != 'maybe'
            GROUP BY COALESCE(c.name, dc.name) COLLATE NOCASE""",
         (deck_id,),
     )
@@ -840,7 +1076,7 @@ def deck_missing(deck_id: int, include_basics: bool = False):
         for r in db.query(
             """SELECT COALESCE(c.name, dc.name) AS name, SUM(dc.quantity) AS n
                FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
-               WHERE dc.deck_id != ?
+               WHERE dc.deck_id != ? AND COALESCE(dc.category, '') != 'maybe'
                GROUP BY COALESCE(c.name, dc.name) COLLATE NOCASE""",
             (deck_id,),
         )
@@ -922,10 +1158,13 @@ class ApplyIn(BaseModel):
     changes: list[dict]
 
 
-class LocalChatIn(BaseModel):
+class ChatIn(BaseModel):
     deck_id: int
     question: str = ""
     include_collection: bool = True
+    # Off by default on the billed paths: off-color cards can't go in the deck,
+    # so they are tokens spent on cards the answer has to ignore.
+    include_offcolor: bool = False
 
 
 @app.post("/api/lab/prompt")
@@ -946,6 +1185,10 @@ def lab_parse(payload: ParseIn):
 
 @app.post("/api/lab/apply")
 def lab_apply(payload: ApplyIn):
+    # One click here can rewrite a dozen slots, so the deck is recorded first
+    # and the Versions panel can put it back.
+    snapshot_deck(payload.deck_id, f"before {len(payload.changes)} Deck Lab change(s)")
+
     applied, skipped = [], []
     for change in payload.changes:
         name = change.get("name")
@@ -998,19 +1241,44 @@ def lab_note_delete(note_id: int):
     return {"ok": True}
 
 
+def _chat_prompt(payload: ChatIn):
+    prompt = lab.build_prompt(
+        payload.deck_id, payload.question, payload.include_collection,
+        include_offcolor=payload.include_offcolor,
+    )
+    if prompt is None:
+        raise HTTPException(404, "No deck with that id.")
+    return prompt
+
+
+@app.post("/api/lab/claude")
+def lab_claude(payload: ChatIn):
+    """Ask Claude directly, using the key saved in Settings."""
+    api_key = db.get_setting("claude_api_key")
+    if not api_key:
+        raise HTTPException(400, "Add your Claude API key in Settings first.")
+
+    prompt = _chat_prompt(payload)
+    try:
+        reply = lab.chat_claude(prompt, api_key, db.get_setting("claude_model"))
+    except lab.ChatError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 - never take the app down over a reply
+        raise HTTPException(502, f"The Claude call failed: {exc}") from exc
+    return {"response": reply, "prompt": prompt}
+
+
 @app.post("/api/lab/local")
-def lab_local(payload: LocalChatIn):
+def lab_local(payload: ChatIn):
     endpoint = db.get_setting("local_endpoint")
     model = db.get_setting("local_model")
     if not endpoint or not model:
         raise HTTPException(
             400, "Set a local model endpoint and name in Settings first."
         )
-    prompt = lab.build_prompt(
-        payload.deck_id, payload.question, payload.include_collection
-    )
+    prompt = _chat_prompt(payload)
     try:
-        reply = lab.chat_local(prompt, endpoint, model)
+        reply = lab.chat_local(prompt, endpoint, model, db.get_setting("local_api_key"))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(502, f"The local model didn't respond: {exc}") from exc
     return {"response": reply, "prompt": prompt}
@@ -1027,6 +1295,28 @@ def enrich_status():
 @app.post("/api/enrich/run")
 def enrich_run(force: bool = False):
     return scryfall.enrich_all(force=force)
+
+
+@app.post("/api/prices/refresh")
+def prices_refresh():
+    """Re-price the whole cached collection. Shares the enrichment progress
+    bar, so the UI already knows how to follow it."""
+    return scryfall.refresh_prices()
+
+
+def prices_as_of():
+    """When prices were last pulled, and how many cards have never been priced.
+
+    Cards cached before this column existed have no timestamp, so a collection
+    that has never been re-priced reports a count and no date -- which is the
+    honest answer rather than a reassuring one.
+    """
+    row = db.query_one(
+        """SELECT MAX(fetched_at) AS newest,
+                  SUM(CASE WHEN fetched_at IS NULL THEN 1 ELSE 0 END) AS undated
+           FROM cards WHERE enriched = 1"""
+    ) or {}
+    return {"prices_as_of": row.get("newest"), "prices_undated": row.get("undated") or 0}
 
 
 @app.get("/api/version")
@@ -1109,9 +1399,18 @@ def open_storage():
     return {"ok": True}
 
 
+# Settings holding a credential. The value is never sent back to the page: the
+# form reports whether one is stored and replaces it only when something new is
+# typed in, so a reload can't quietly echo the key into the DOM.
+SECRET_SETTINGS = ("claude_api_key", "local_api_key")
+
+
 @app.get("/api/settings")
 def get_settings():
-    return {r["key"]: r["value"] for r in db.query("SELECT key, value FROM settings")}
+    values = {r["key"]: r["value"] for r in db.query("SELECT key, value FROM settings")}
+    for key in SECRET_SETTINGS:
+        values[f"{key}_set"] = bool(values.pop(key, None))
+    return values
 
 
 @app.post("/api/settings")
@@ -1124,8 +1423,8 @@ def save_settings(payload: dict):
 @app.post("/api/reset")
 def reset_all():
     """Empty every table but keep the file and schema in place."""
-    for table in ("deck_cards", "decks", "collection_items", "cards",
-                  "lab_notes", "import_log"):
+    for table in ("deck_versions", "deck_cards", "decks", "collection_items",
+                  "cards", "lab_notes", "import_log"):
         db.execute(f"DELETE FROM {table}")
     db.execute("DELETE FROM sqlite_sequence")
     return {"ok": True}
@@ -1150,11 +1449,13 @@ def overall_stats():
         "decks": db.query_one("SELECT COUNT(*) AS n FROM decks")["n"],
         "value": round(value["v"] or 0, 2),
         "assigned": db.query_one(
-            "SELECT COALESCE(SUM(quantity),0) AS n FROM deck_cards"
+            f"SELECT COALESCE(SUM(quantity),0) AS n FROM deck_cards "
+            f"WHERE {NOT_MAYBE_BARE}"
         )["n"],
         "last_import": db.query_one(
             "SELECT * FROM import_log ORDER BY created_at DESC LIMIT 1"
         ),
+        **prices_as_of(),
     }
 
 

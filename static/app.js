@@ -14,6 +14,8 @@ const state = {
   version: null,
   storage: null,
   alive: null,
+  versions: [],
+  hand: null,
 };
 
 const COLORS = ['W', 'U', 'B', 'R', 'G', 'C'];
@@ -81,6 +83,17 @@ function fmtSize(bytes) {
   return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
+// Fisher-Yates. Array.sort with a random comparator is not a shuffle -- it
+// biases toward the original order and the bias is exactly what a sample hand
+// is meant to reveal.
+function shuffle(list) {
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
 function debounce(fn, ms) {
   let t;
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
@@ -124,6 +137,13 @@ const ui = {
 
   async loadDecks() {
     state.decks = await api('/api/decks');
+    this.renderDecks();
+  },
+
+  // Filtering and sorting happen here rather than on the server: the whole
+  // list is already in hand, and a round trip per keystroke would be slower
+  // than the keystroke.
+  renderDecks() {
     const host = document.getElementById('deckGrid');
 
     if (!state.decks.length) {
@@ -135,22 +155,68 @@ const ui = {
       return;
     }
 
-    host.innerHTML = state.decks.map((d) => {
+    const q = (document.getElementById('deckSearch').value || '').trim().toLowerCase();
+    const order = {
+      name: (a, b) => a.name.localeCompare(b.name),
+      size: (a, b) => b.card_count - a.card_count || a.name.localeCompare(b.name),
+      updated: (a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')),
+    }[document.getElementById('deckSort').value];
+
+    const decks = state.decks
+      .filter((d) => !q
+        || d.name.toLowerCase().includes(q)
+        || (d.commander || '').toLowerCase().includes(q))
+      .sort(order || (() => 0));
+
+    if (!decks.length) {
+      host.innerHTML = `<div class="empty" style="grid-column:1/-1">
+        <h3>Nothing matches “${esc(q)}”</h3>
+        <p>${state.decks.length} deck${state.decks.length === 1 ? '' : 's'} in total.</p>
+      </div>`;
+      return;
+    }
+
+    host.innerHTML = decks.map((d) => {
       const ci = d.color_identity && d.color_identity.length ? d.color_identity : ['C'];
       const bar = ci.map((c) => `<i style="background:${MANA_HEX[c]}"></i>`).join('');
       const size = d.card_count;
       const flag = d.format === 'commander' && size !== 100
         ? `<span style="color:var(--warn)">${size}</span>` : size;
+      // The commander's illustration sits behind the tile. Its URL is derived
+      // from the cached card image rather than stored, so keep the plain card
+      // image as a second try -- artMissing walks it down from there.
+      const art = d.commander_art_crop
+        ? `<img class="art" src="${esc(d.commander_art_crop)}" alt="" loading="lazy"
+                data-fallback="${esc(d.commander_art || '')}" onerror="ui.artMissing(this)">
+           <span class="scrim"></span>`
+        : '';
       return `<div class="deck-tile" onclick="ui.openDeck(${d.id})">
+        ${art}
         <div class="bar">${bar}</div>
         <h3>${esc(d.name)}</h3>
         <div class="cmdr">${d.commander ? esc(d.commander) : '<span class="faint">No commander set</span>'}</div>
         <div class="meta">
-          <span>${flag} cards</span>
+          <span>${flag} cards${d.maybe_count ? ` · ${d.maybe_count} maybe` : ''}</span>
           <span>${d.source === 'manabox' ? 'from CSV' : 'built here'}</span>
         </div>
       </div>`;
     }).join('');
+  },
+
+  // A derived art_crop URL that 404s shouldn't leave a broken image in the
+  // tile: try the plain card image once, then drop both layers and let the
+  // panel show through as it did before.
+  artMissing(img) {
+    const fallback = img.dataset.fallback;
+    img.dataset.fallback = '';
+    if (fallback) {
+      img.classList.add('full-card');
+      img.src = fallback;
+      return;
+    }
+    const scrim = img.parentElement && img.parentElement.querySelector('.scrim');
+    if (scrim) scrim.remove();
+    img.remove();
   },
 
   async openDeck(id) {
@@ -168,6 +234,7 @@ const ui = {
     this.renderCurve(s);
     this.renderBreakdown(s);
     this.checkLegality(id);
+    this.loadVersions(id);
 
     document.querySelectorAll('.view').forEach((v) => v.classList.add('hidden'));
     document.getElementById('view-deck').classList.remove('hidden');
@@ -235,11 +302,22 @@ const ui = {
       html += `<div class="section-head"><h4>${label}</h4><span class="n">${n}</span></div>
         <div class="card-list">${cards.map((c) => this.cardRow(c)).join('')}</div>`;
     }
+    const maybe = state.deck.maybeboard || [];
+    if (maybe.length) {
+      const n = maybe.reduce((a, c) => a + c.quantity, 0);
+      html += `<div class="section-head">
+          <h4>Maybeboard</h4><span class="n">${n}</span>
+          <span class="faint small">candidates — not counted in the deck,
+            its curve, its legality, or what you've committed copies to</span>
+        </div>
+        <div class="card-list">${maybe.map((c) => this.cardRow(c, true)).join('')}</div>`;
+    }
+
     document.getElementById('deckCards').innerHTML = html
       || `<div class="empty"><h3>Empty deck</h3><p>Add cards with the box above.</p></div>`;
   },
 
-  cardRow(c) {
+  cardRow(c, maybe = false) {
     // Warn when a card is committed to more decks than you physically own.
     const elsewhere = (c.also_in || []).map((d) =>
       `<span class="chip conflict">also in ${esc(d.name)}</span>`).join('');
@@ -247,7 +325,8 @@ const ui = {
       ? `<span class="chip conflict">own ${c.owned}</span>` : '';
     const cmdr = c.is_commander ? '<span class="chip cmdr">commander</span>' : '';
 
-    return `<div class="card-row with-actions ${c.is_commander ? 'is-commander' : ''}"
+    return `<div class="card-row with-actions ${c.is_commander ? 'is-commander' : ''}
+                 ${maybe ? 'is-maybe' : ''}"
                  onclick="ui.showCard('${c.scryfall_id}')">
       <i class="spine" style="${spineStyle(c.color_identity)}"></i>
       <span class="qty">${c.quantity}×</span>
@@ -256,11 +335,23 @@ const ui = {
       <span class="chips">${cmdr}${shortfall}${elsewhere}</span>
       <span class="cost mono" title="${esc(c.mana_cost || '')}">${esc(front(c.mana_cost))}</span>
       <span class="actions" onclick="event.stopPropagation()">
-        <button title="Make commander" onclick="ui.setCommander('${c.scryfall_id}')">★</button>
+        ${maybe ? '' : `<button title="Make commander"
+          onclick="ui.setCommander('${c.scryfall_id}')">★</button>`}
+        ${c.is_commander ? '' : `<button
+          title="${maybe ? 'Move into the deck' : 'Move to the maybeboard'}"
+          onclick="ui.setMaybe('${c.scryfall_id}', ${!maybe})">${maybe ? '↑' : '?'}</button>`}
         <button title="Add a copy" onclick="ui.bump('${c.scryfall_id}', 1)">+</button>
         <button class="rm" title="Remove" onclick="ui.bump('${c.scryfall_id}', -1)">−</button>
       </span>
     </div>`;
+  },
+
+  async setMaybe(scryfallId, maybe) {
+    await api(`/api/decks/${state.deck.id}/cards/${scryfallId}`, {
+      method: 'PATCH', body: JSON.stringify({ category: maybe ? 'maybe' : '' }),
+    });
+    toast(maybe ? 'Moved to the maybeboard' : 'Moved into the deck');
+    this.openDeck(state.deck.id);
   },
 
   renderCurve(s) {
@@ -475,6 +566,14 @@ const ui = {
       .map(([k, n]) => ({ key: k, n })).sort((a, b) => b.n - a.n);
     const curveMax = Math.max(1, ...Object.values(s.curve));
 
+    // Value is only as current as the prices behind it, so say when they came
+    // from rather than presenting a stale total as fact.
+    const priceNote = (t.prices_as_of
+      ? `Prices last refreshed ${t.prices_as_of}`
+      : 'Prices are from whenever each card was first looked up')
+      + (t.prices_undated
+        ? ` · ${t.prices_undated.toLocaleString()} never re-priced` : '');
+
     host.innerHTML = `
       <div class="grid stat-row mb">
         <div class="stat"><div class="k">Total cards</div><div class="v">${t.copies.toLocaleString()}</div></div>
@@ -488,6 +587,11 @@ const ui = {
         <div class="stat"><div class="k">Unassigned</div><div class="v">${t.unassigned.toLocaleString()}</div></div>
         <div class="stat"><div class="k">Idle value</div><div class="v">$${s.idle_value.toLocaleString()}</div></div>
         <div class="stat"><div class="k">Decks</div><div class="v">${t.decks}</div></div>
+      </div>
+
+      <div class="spread mb">
+        <span class="small faint" id="priceNote">${esc(priceNote)}</span>
+        <button class="btn small" onclick="ui.refreshPrices()">Refresh prices</button>
       </div>
 
       ${t.unenriched ? `<div class="panel mb"><span class="small">
@@ -571,7 +675,9 @@ const ui = {
   },
 
   async bump(scryfallId, delta) {
-    const card = state.deck.cards.find((c) => c.scryfall_id === scryfallId);
+    const card = [...state.deck.cards, ...(state.deck.maybeboard || [])]
+      .find((c) => c.scryfall_id === scryfallId);
+    if (!card) return;
     const qty = card.quantity + delta;
     await api(`/api/decks/${state.deck.id}/cards/${scryfallId}`, {
       method: 'PATCH', body: JSON.stringify({ quantity: qty }),
@@ -585,6 +691,121 @@ const ui = {
     });
     toast('Commander set');
     this.openDeck(state.deck.id);
+  },
+
+  // ----------------------------------------------------------- versions
+
+  async loadVersions(deckId) {
+    let versions;
+    try { versions = await api(`/api/decks/${deckId}/versions`); } catch (_) { return; }
+    state.versions = versions;
+
+    document.getElementById('versions').innerHTML = versions.length
+      ? versions.map((v) => `<div class="version-row">
+          <span class="nm">${esc(v.label || 'checkpoint')}
+            <span class="faint">${esc((v.created_at || '').slice(0, 16))} ·
+              ${v.card_count} cards</span></span>
+          <button class="btn small" title="Put the deck back to this"
+                  onclick="ui.restoreVersion(${v.id})">Restore</button>
+        </div>`).join('')
+      : `<div class="faint small">Nothing saved yet. One is recorded automatically
+         before a pasted list or an applied batch of Deck Lab changes.</div>`;
+  },
+
+  async saveVersion() {
+    const label = prompt('Name this checkpoint', new Date().toLocaleString());
+    if (label === null) return;
+    try {
+      await api(`/api/decks/${state.deck.id}/versions`, {
+        method: 'POST', body: JSON.stringify({ label }),
+      });
+      toast('Checkpoint saved');
+      this.loadVersions(state.deck.id);
+    } catch (e) { toast(e.message, true); }
+  },
+
+  async restoreVersion(id) {
+    const v = (state.versions || []).find((x) => x.id === id);
+    const what = v ? `"${v.label}" (${v.card_count} cards)` : 'that version';
+    if (!confirm(`Replace this deck's cards with ${what}?\n\n`
+      + 'The deck as it stands now is recorded first, so this can be undone.')) return;
+
+    const r = await api(`/api/decks/${state.deck.id}/versions/${id}/restore`,
+                        { method: 'POST' });
+    toast(`Restored ${r.restored} cards`);
+    this.openDeck(state.deck.id);
+  },
+
+  // -------------------------------------------------------- sample hand
+
+  sampleHand() {
+    if (!state.deck) return;
+
+    // The commander starts in the command zone, not the library, so it is not
+    // part of what you shuffle. Everything else goes in once per copy.
+    const library = [];
+    for (const c of state.deck.cards) {
+      if (c.is_commander) continue;
+      for (let i = 0; i < c.quantity; i++) library.push(c);
+    }
+    if (!library.length) return toast('Nothing to draw — this deck is empty', true);
+
+    state.hand = { library, deck: [], drawn: [], mulligans: 0 };
+
+    const cmdr = state.deck.cards.find((c) => c.is_commander);
+    this.modal(`
+      <h3>Sample hand</h3>
+      <p class="small muted">${cmdr
+        ? `${esc(cmdr.name)} starts in the command zone, so it isn't shuffled in.`
+        : 'No commander set, so the whole list is shuffled together.'}</p>
+      <div class="note mb" id="handNote"></div>
+      <div id="handCards" class="hand"></div>
+      <div class="row mt">
+        <button class="btn primary" onclick="ui.drawHand(0)">Shuffle &amp; draw 7</button>
+        <button class="btn" onclick="ui.mulligan()">Mulligan</button>
+        <button class="btn" onclick="ui.drawOne()">Draw one</button>
+      </div>`, 'wide');
+    this.drawHand(0);
+  },
+
+  drawHand(mulligans) {
+    const h = state.hand;
+    h.mulligans = mulligans;
+    h.deck = shuffle(h.library.slice());
+    h.drawn = h.deck.splice(0, 7);
+    this.renderHand();
+  },
+
+  mulligan() { this.drawHand(state.hand.mulligans + 1); },
+
+  drawOne() {
+    const h = state.hand;
+    if (!h.deck.length) return toast('Nothing left in the library', true);
+    h.drawn.push(h.deck.shift());
+    this.renderHand();
+  },
+
+  renderHand() {
+    const h = state.hand;
+    const lands = h.drawn.filter((c) => (c.type_line || '').includes('Land')).length;
+
+    // London mulligan: you always draw seven and put one card per mulligan on
+    // the bottom, so say how many rather than dealing a shorter hand.
+    const bottom = h.mulligans
+      ? ` · mulligan ${h.mulligans} — put ${h.mulligans} back on the bottom`
+      : '';
+    document.getElementById('handNote').textContent =
+      `${h.drawn.length} cards · ${lands} land${lands === 1 ? '' : 's'} · `
+      + `${h.deck.length} left in library${bottom}`;
+
+    document.getElementById('handCards').innerHTML = h.drawn.map((c) => {
+      const img = c.image_normal || c.image_small;
+      return `<figure class="hand-card" title="${esc(c.type_line || '')}">
+        ${img ? `<img src="${esc(img)}" alt="${esc(c.name)}" loading="lazy">`
+              : `<span class="no-img">${esc(c.name)}</span>`}
+        <figcaption>${esc(c.name)}</figcaption>
+      </figure>`;
+    }).join('');
   },
 
   async saveNotes() {
@@ -878,7 +1099,18 @@ Deck
     this.labDeckChanged();
 
     const settings = await api('/api/settings');
-    document.getElementById('labLocalBtn').disabled = !settings.local_endpoint;
+
+    const claudeBtn = document.getElementById('labClaudeBtn');
+    claudeBtn.disabled = !settings.claude_api_key_set;
+    claudeBtn.title = settings.claude_api_key_set
+      ? `Send this prompt to ${settings.claude_model || 'claude-opus-5'} and read the reply back in`
+      : 'Add a Claude API key in Settings to ask directly';
+
+    const localBtn = document.getElementById('labLocalBtn');
+    localBtn.disabled = !settings.local_endpoint;
+    localBtn.title = settings.local_endpoint
+      ? `Send this prompt to ${settings.local_endpoint}`
+      : 'Set a model endpoint in Settings to ask directly';
   },
 
   async labDeckChanged() {
@@ -929,22 +1161,46 @@ Deck
     }
   },
 
-  async labLocal() {
+  // Both direct-model buttons do the same dance: lock the button so a slow
+  // answer can't be asked for twice, drop the reply in, and read the
+  // suggestions straight out of it.
+  async askModel(path, btnId, busyLabel) {
     const deckId = +document.getElementById('labDeck').value;
-    toast('Asking the local model…');
+    if (!deckId) return toast('Pick a deck first', true);
+
+    const btn = document.getElementById(btnId);
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = busyLabel;
     try {
-      const r = await api('/api/lab/local', {
+      const r = await api(path, {
         method: 'POST',
         body: JSON.stringify({
           deck_id: deckId,
           question: document.getElementById('labQuestion').value,
           include_collection: document.getElementById('labIncludeColl').checked,
+          include_offcolor: document.getElementById('labIncludeOff').checked,
         }),
       });
-      document.getElementById('labResponse').value = r.response;
       document.getElementById('labPrompt').value = r.prompt;
+      document.getElementById('promptSize').textContent =
+        `${r.prompt.length.toLocaleString()} characters`;
+      document.getElementById('labResponse').value = r.response;
       this.parseResponse();
-    } catch (e) { toast(e.message, true); }
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
+  },
+
+  labClaude() {
+    return this.askModel('/api/lab/claude', 'labClaudeBtn', 'Asking Claude…');
+  },
+
+  labLocal() {
+    return this.askModel('/api/lab/local', 'labLocalBtn', 'Thinking…');
   },
 
   async parseResponse() {
@@ -1057,13 +1313,69 @@ Deck
     else if (state.view === 'collection') this.loadCollection(true);
   },
 
+  async refreshPrices() {
+    if (!confirm('Re-check every cached card against Scryfall for a current price?'
+      + '\n\nFor a few thousand cards this takes a minute or two.')) return;
+    try { await api('/api/prices/refresh', { method: 'POST' }); }
+    catch (e) { return toast(e.message, true); }
+    toast('Refreshing prices…');
+    this.pollPrices();
+  },
+
+  // Prices share the enrichment worker, so they share its status endpoint.
+  async pollPrices() {
+    let s;
+    try { s = await api('/api/enrich/status'); } catch (_) { return; }
+    const note = document.getElementById('priceNote');
+    if (note) note.textContent = s.message;
+    if (s.running) { setTimeout(() => this.pollPrices(), 900); return; }
+    toast(s.message);
+    if (state.view === 'stats') this.loadStats();
+  },
+
+  // ------------------------------------------------------- backup/export
+
+  // Both responses carry Content-Disposition: attachment, so pointing the
+  // window at them downloads the file and leaves the page where it is.
+  backupDb() {
+    toast('Preparing a database snapshot…');
+    window.location.href = '/api/backup';
+  },
+
+  exportCollection() {
+    window.location.href = '/api/collection/export';
+  },
+
   // ------------------------------------------------------------- settings
 
   async loadSettings() {
     const s = await api('/api/settings');
+    document.getElementById('setClaudeModel').value = s.claude_model || '';
     document.getElementById('setEndpoint').value = s.local_endpoint || '';
     document.getElementById('setModel').value = s.local_model || '';
+    this.showKey('setClaudeKey', 'claudeKeyState', 'claudeKeyClear', s.claude_api_key_set);
+    this.showKey('setLocalKey', 'localKeyState', 'localKeyClear', s.local_api_key_set);
     this.loadStorage();
+  },
+
+  // A saved key never comes back from the server, so the box always starts
+  // empty and the placeholder carries the state instead.
+  showKey(inputId, stateId, clearId, stored) {
+    const input = document.getElementById(inputId);
+    input.value = '';
+    input.placeholder = stored ? 'A key is saved — type a new one to replace it' : '';
+    document.getElementById(stateId).textContent =
+      stored ? 'Key saved.' : 'No key saved yet.';
+    document.getElementById(clearId).disabled = !stored;
+  },
+
+  async removeKey(key) {
+    if (!confirm('Remove the saved key?')) return;
+    await api('/api/settings', {
+      method: 'POST', body: JSON.stringify({ [key]: '' }),
+    });
+    toast('Key removed');
+    this.loadSettings();
   },
 
   // ---------------------------------------------------------- data folder
@@ -1126,14 +1438,22 @@ Deck
   },
 
   async saveSettings() {
-    await api('/api/settings', {
-      method: 'POST',
-      body: JSON.stringify({
-        local_endpoint: document.getElementById('setEndpoint').value.trim(),
-        local_model: document.getElementById('setModel').value.trim(),
-      }),
-    });
+    const payload = {
+      claude_model: document.getElementById('setClaudeModel').value.trim(),
+      local_endpoint: document.getElementById('setEndpoint').value.trim(),
+      local_model: document.getElementById('setModel').value.trim(),
+    };
+    // An empty key box means "leave the saved key alone", not "erase it" --
+    // Remove key is the only thing that clears one.
+    for (const [field, setting] of [['setClaudeKey', 'claude_api_key'],
+                                    ['setLocalKey', 'local_api_key']]) {
+      const typed = document.getElementById(field).value.trim();
+      if (typed) payload[setting] = typed;
+    }
+
+    await api('/api/settings', { method: 'POST', body: JSON.stringify(payload) });
     toast('Settings saved');
+    this.loadSettings();
   },
 
   async resetAll() {
@@ -1187,10 +1507,10 @@ Deck
 
   // ---------------------------------------------------------------- modal
 
-  modal(html) {
+  modal(html, cls = '') {
     const host = document.getElementById('modalHost');
     host.innerHTML = `<div class="modal-bg" onclick="if(event.target===this)ui.closeModal()">
-      <div class="modal">${html}
+      <div class="modal ${cls}">${html}
         <div class="foot"><button class="btn" onclick="ui.closeModal()">Close</button></div>
       </div></div>`;
   },

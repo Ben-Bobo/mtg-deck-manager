@@ -4,12 +4,15 @@ Without an API key the loop is: the app writes a prompt containing your deck
 and the relevant parts of your collection, you paste it into Claude, then paste
 the reply back here. Suggested swaps are parsed into changes you can apply.
 
-If a local OpenAI-compatible server is configured (Ollama, LM Studio, llama.cpp),
-the same prompt can be sent to it directly instead.
+With a key in Settings the app makes the call itself and fills the reply box in,
+so the parsing step is the only thing left. Two routes exist: chat_claude() talks
+to the Anthropic API, and chat_local() talks to any OpenAI-compatible server --
+a local one (Ollama, LM Studio, llama.cpp) or a hosted service with a key.
 """
 
 import re
 
+import anthropic
 import httpx
 
 import db
@@ -251,13 +254,22 @@ def parse_response(deck_id, text):
     return changes
 
 
-def chat_local(prompt, endpoint, model):
-    """Send the prompt to a local OpenAI-compatible server."""
+class ChatError(Exception):
+    """A model call that failed for a reason worth putting in front of the player."""
+
+
+def chat_local(prompt, endpoint, model, api_key=None):
+    """Send the prompt to an OpenAI-compatible server.
+
+    A local server needs no key; a hosted one (OpenAI, OpenRouter, Groq) takes
+    the same request shape with a bearer token, so both go through here.
+    """
     url = endpoint.rstrip("/")
     if not url.endswith("/chat/completions"):
         url = f"{url}/v1/chat/completions" if "/v1" not in url else f"{url}/chat/completions"
 
-    with httpx.Client(timeout=300) as client:
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    with httpx.Client(timeout=300, headers=headers) as client:
         resp = client.post(
             url,
             json={
@@ -269,3 +281,63 @@ def chat_local(prompt, endpoint, model):
         resp.raise_for_status()
         data = resp.json()
         return data["choices"][0]["message"]["content"]
+
+
+# ------------------------------------------------------------------ claude
+
+DEFAULT_CLAUDE_MODEL = "claude-opus-5"
+
+# A full deck prompt runs to tens of thousands of tokens and a "build out the
+# rest of the deck" reply is long, so give the answer room. Requests this size
+# stream: waiting on a complete response can outlast the HTTP timeout before the
+# first byte ever arrives.
+CLAUDE_MAX_TOKENS = 32000
+
+
+def _api_detail(exc):
+    """The human-readable half of an API error, when there is one."""
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        message = (body.get("error") or {}).get("message")
+        if message:
+            return message
+    return getattr(exc, "message", None) or str(exc)
+
+
+def chat_claude(prompt, api_key, model=None):
+    """Send the prompt straight to Claude and hand back the text of the reply."""
+    client = anthropic.Anthropic(api_key=api_key)
+
+    try:
+        # `thinking` is deliberately left unset. Claude Opus 5 reasons
+        # adaptively by default, which is what this wants, and spelling it out
+        # would reject any older model someone types into the model box.
+        with client.messages.stream(
+            model=(model or "").strip() or DEFAULT_CLAUDE_MODEL,
+            max_tokens=CLAUDE_MAX_TOKENS,
+            messages=[{"role": "user", "content": prompt}],
+        ) as stream:
+            message = stream.get_final_message()
+    except anthropic.AuthenticationError:
+        raise ChatError("Claude rejected that API key.") from None
+    except anthropic.PermissionDeniedError:
+        raise ChatError("That key isn't allowed to use this model.") from None
+    except anthropic.RateLimitError:
+        raise ChatError("Claude is rate-limiting this key. Try again shortly.") from None
+    except anthropic.APIConnectionError:
+        raise ChatError("Couldn't reach Claude. Check your connection.") from None
+    except anthropic.APIStatusError as exc:
+        raise ChatError(f"Claude returned {exc.status_code}: {_api_detail(exc)}") from None
+
+    text = "\n".join(b.text for b in message.content if b.type == "text").strip()
+
+    if message.stop_reason == "refusal":
+        raise ChatError("Claude declined to answer that one.")
+    if not text:
+        raise ChatError("Claude sent back an empty reply.")
+    if message.stop_reason == "max_tokens":
+        text += (
+            f"\n\n[Claude hit the {CLAUDE_MAX_TOKENS:,}-token reply limit, so this is "
+            f"cut off. Ask for a shorter answer, or fewer changes at a time.]"
+        )
+    return text

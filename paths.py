@@ -16,7 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 
 # Set this to a URL serving a JSON file like {"version": "1.3.0", "url": "..."}
 # to have the app tell people when a newer build is available. Empty disables it.

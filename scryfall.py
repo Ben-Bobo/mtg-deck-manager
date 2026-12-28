@@ -33,6 +33,11 @@ _request_lock = threading.Lock()
 _last_request = 0.0
 
 
+def _now():
+    """Timestamp for the price/data freshness column."""
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _throttle():
     global _last_request
     with _request_lock:
@@ -80,8 +85,8 @@ def _store(card):
             mana_cost, cmc, type_line, oracle_text, power, toughness,
             colors, color_identity, keywords, legalities,
             image_small, image_normal, price_usd, scryfall_uri, layout,
-            card_faces, enriched, enrich_error
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,NULL)
+            card_faces, fetched_at, enriched, enrich_error
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,NULL)
         ON CONFLICT(scryfall_id) DO UPDATE SET
             name=excluded.name, set_code=excluded.set_code,
             set_name=excluded.set_name, collector_number=excluded.collector_number,
@@ -93,7 +98,7 @@ def _store(card):
             image_small=excluded.image_small, image_normal=excluded.image_normal,
             price_usd=excluded.price_usd, scryfall_uri=excluded.scryfall_uri,
             layout=excluded.layout, card_faces=excluded.card_faces,
-            enriched=1, enrich_error=NULL
+            fetched_at=excluded.fetched_at, enriched=1, enrich_error=NULL
         """,
         (
             card.get("id"),
@@ -118,6 +123,7 @@ def _store(card):
             card.get("scryfall_uri"),
             card.get("layout"),
             json.dumps(faces) if faces else None,
+            _now(),
         ),
     )
 
@@ -229,6 +235,79 @@ def _name_for(scryfall_id):
         (scryfall_id,),
     )
     return row["name"] if row else "Unknown card"
+
+
+# ------------------------------------------------------------------ prices
+
+def refresh_prices():
+    """Re-fetch just the price of every card already cached.
+
+    Prices are the one cached field that goes stale on its own -- everything
+    else about a printing is fixed once it's published. A full re-enrich would
+    rewrite oracle text, images and legalities for thousands of cards to get
+    them; this asks Scryfall for the same batches but keeps only what moves.
+    """
+    with _lock:
+        if progress["running"]:
+            return progress
+
+    ids = [
+        r["scryfall_id"]
+        for r in db.query("SELECT scryfall_id FROM cards WHERE enriched = 1")
+    ]
+    progress.update(
+        running=True, done=0, total=len(ids), errors=0,
+        message=f"Refreshing prices for {len(ids)} cards" if ids
+                else "No cards to price yet",
+    )
+
+    if not ids:
+        progress["running"] = False
+        return progress
+
+    threading.Thread(target=_run_prices, args=(ids,), daemon=True).start()
+    return progress
+
+
+def _run_prices(ids):
+    stamp = _now()
+    try:
+        with httpx.Client(headers=HEADERS, timeout=30) as client:
+            for start in range(0, len(ids), BATCH_SIZE):
+                batch = ids[start:start + BATCH_SIZE]
+                try:
+                    resp = client.post(
+                        f"{API}/cards/collection",
+                        json={"identifiers": [{"id": i} for i in batch]},
+                    )
+                    resp.raise_for_status()
+                    for card in resp.json().get("data", []):
+                        # A card with no USD price (unpriced promo, or a
+                        # printing delisted from the market) writes NULL back
+                        # rather than keeping a number that no longer holds.
+                        db.execute(
+                            """UPDATE cards SET price_usd = ?, fetched_at = ?
+                               WHERE scryfall_id = ?""",
+                            ((card.get("prices") or {}).get("usd"), stamp,
+                             card.get("id")),
+                        )
+                except Exception as exc:  # noqa: BLE001 - partial failure is fine
+                    progress["errors"] += len(batch)
+                    progress["message"] = f"Batch failed: {exc}"
+
+                progress["done"] = min(start + BATCH_SIZE, len(ids))
+                progress["message"] = (
+                    f"Priced {progress['done']} of {len(ids)} cards"
+                )
+                time.sleep(REQUEST_DELAY)
+    finally:
+        progress["running"] = False
+        if progress["errors"]:
+            progress["message"] = (
+                f"Finished with {progress['errors']} card(s) Scryfall didn't price"
+            )
+        else:
+            progress["message"] = f"Refreshed {progress['done']} prices"
 
 
 def search_by_name(name):

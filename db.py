@@ -95,6 +95,21 @@ CREATE TABLE IF NOT EXISTS deck_cards (
 
 CREATE INDEX IF NOT EXISTS idx_dc_scryfall ON deck_cards(scryfall_id);
 
+-- Snapshots of a decklist, taken before anything rewrites it in bulk. The
+-- cards go in as one JSON blob on purpose: this is an undo stack, not a
+-- queryable history, so a second join table would buy nothing.
+CREATE TABLE IF NOT EXISTS deck_versions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    deck_id     INTEGER NOT NULL,
+    label       TEXT,
+    card_count  INTEGER NOT NULL DEFAULT 0,
+    cards       TEXT NOT NULL,
+    created_at  TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (deck_id) REFERENCES decks(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_dv_deck ON deck_versions(deck_id, id DESC);
+
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT
@@ -213,9 +228,28 @@ def relocate(new_dir):
     return {"path": str(target), "moved": moved, "adopted": adopted}
 
 
+# Columns added after a release shipped. CREATE TABLE IF NOT EXISTS leaves an
+# existing table alone, so a new column has to be added by hand -- and SQLite
+# has no ADD COLUMN IF NOT EXISTS, so each one is checked against the table
+# first. Adding a column is the only migration shape this app needs: it never
+# drops or retypes one, which is what would require rebuilding a table.
+NEW_COLUMNS = {
+    "cards": [("fetched_at", "TEXT")],
+}
+
+
+def _migrate(conn):
+    for table, columns in NEW_COLUMNS.items():
+        have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in columns:
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
 def init_db():
     conn = get_conn()
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.commit()
 
 

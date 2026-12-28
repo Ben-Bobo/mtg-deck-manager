@@ -9,7 +9,8 @@ exports, keep editable decklists, see which cards are committed where, and work
 through deck ideas with Claude.
 
 Everything runs on your own machine. The only outbound calls are to Scryfall for
-card details and to GitHub to check for updates.
+card details, to GitHub to check for updates, and — if you add an API key — to
+whichever model you point the Deck Lab at.
 
 ## For anyone who just wants to use it
 
@@ -49,10 +50,26 @@ collection each time, so each import replaces the previous snapshot rather than
 stacking duplicates. Binders marked as decks become decks. Decks you build in
 the app are never touched by an import.
 
-**Decks** — Cards grouped by type, with mana curve, colour breakdown, and total
-value. Hovering a row exposes controls to set the commander or change counts.
+**Decks** — Each deck tile carries its commander's illustration behind the
+title. Search and sort the grid by name, size, or when a deck last changed.
+Inside, cards are grouped by type, with mana curve, colour breakdown, and
+total value. Hovering a row exposes controls to set the commander or change counts.
 Flags warn when a card sits in another decklist too, or when you have committed
 more copies than you own. **Paste a list** loads a whole decklist at once.
+
+**Sample hand** shuffles the deck and deals seven, with mulligans and extra
+draws. The commander stays in the command zone rather than being shuffled in.
+
+**Versions** records the decklist before anything rewrites it in bulk — a pasted
+list, or a batch of Deck Lab changes — so one click puts it back. Restoring is
+itself recorded first, so picking the wrong snapshot is not a dead end. Twelve
+are kept per deck, and **Save now** adds one by hand. Single-card edits aren't
+recorded; they're already one click to reverse.
+
+**Maybeboard** holds cards you're considering. They sit under the decklist and
+keep their printing and count, but they're excluded from the deck's size, curve,
+legality check, export, buy list, and from the copies you've committed — so a
+maybeboard card still reads as free in the Collection.
 
 **Collection** — Every card with its deck assignments. Filter by colour, type,
 deck, or "not in a deck" to find what is idle.
@@ -61,13 +78,30 @@ deck, or "not in a deck" to find what is idle.
 top sets, most valuable cards, deepest duplicates, and how much value is sitting
 in no deck at all.
 
+Prices are cached when a card is first looked up, so the totals say when they
+were last pulled. **Refresh prices** re-asks Scryfall for every cached card and
+updates only the price — a full re-enrich would rewrite oracle text, images, and
+legalities for thousands of cards to get the same numbers.
+
 **Deck Lab** — Builds a prompt containing a deck plus the relevant parts of the
 collection, split into cards legal in the commander's colours and cards that
 are not. Paste it into Claude, paste the reply back, and suggested swaps become
 changes you can apply. Every suggestion is checked against what you own first.
 
-If you run Ollama or LM Studio, put the endpoint in **Settings** and the same
-prompt can be sent directly with no copy-paste.
+The copy-paste step is optional. Put a key in **Settings** and the app makes
+the call itself, filling in the reply and the suggested changes:
+
+- **Claude API key** — a key from
+  [console.anthropic.com](https://console.anthropic.com/settings/keys) enables
+  **Ask Claude** in the Deck Lab toolbar. It defaults to `claude-opus-5`; the
+  model box overrides that. Calls are billed to your own Anthropic account.
+- **Local or OpenAI-compatible endpoint** — Ollama, LM Studio, or llama.cpp on
+  your own machine need no key. A hosted OpenAI-compatible service works through
+  the same fields with a key added.
+
+Keys are stored in your own database alongside everything else, and are never
+sent back to the browser — the Settings form reports only whether one is saved,
+and replaces it when you type a new one.
 
 ## Building the executable
 
@@ -116,7 +150,7 @@ URLs at the top of this file.
 | `main.py` | Entry point for the bundled exe |
 | `run.py` | Entry point when running from source |
 | `app.py` | HTTP routes |
-| `db.py` | SQLite schema and queries |
+| `db.py` | SQLite schema, migrations, and queries |
 | `paths.py` | Version, and where files live when frozen |
 | `updates.py` | GitHub release check |
 | `importer.py` | ManaBox CSV parsing |
@@ -129,8 +163,18 @@ URLs at the top of this file.
 ## Backing up
 
 Everything is in one SQLite file. From source it is `data/collection.db`; from
-the exe it is `%LOCALAPPDATA%\DeckManager\collection.db`. Copy it to back up,
-delete it to start over.
+the exe it is `%LOCALAPPDATA%\DeckManager\collection.db`.
+
+**Settings → Backup and export** has two downloads:
+
+- **Database backup** — a snapshot taken through SQLite's own backup API. Use
+  this rather than copying the file by hand while the app is open: with WAL
+  journalling the newest committed pages can still be sitting in
+  `collection.db-wal`, so a plain copy can arrive missing the last changes.
+- **Collection CSV** — every physical copy, in the columns ManaBox exports, so
+  it can be imported straight back here or taken elsewhere. Binder Type is
+  reconstructed from the decks that came from binders, so deck binders survive
+  the round trip.
 
 Set `DECKMANAGER_DATA` to keep the database somewhere else.
 

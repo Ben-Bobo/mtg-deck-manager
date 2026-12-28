@@ -46,6 +46,16 @@
         </div>
         <button class="btn primary" onclick="ui.newDeck()">New deck</button>
       </div>
+      <div class="toolbar">
+        <input type="search" id="deckSearch" class="grow" autocomplete="off"
+               placeholder="Search decks by name or commander"
+               oninput="ui.renderDecks()">
+        <select id="deckSort" onchange="ui.renderDecks()" title="Sort order">
+          <option value="name">Name</option>
+          <option value="size">Card count</option>
+          <option value="updated">Recently updated</option>
+        </select>
+      </div>
       <div id="deckGrid" class="deck-grid"></div>
     </section>
 
@@ -60,6 +70,7 @@
         <div class="row">
           <button class="btn small" onclick="ui.renameDeck()">Rename</button>
           <button class="btn small" onclick="ui.copyDeck()">Duplicate</button>
+          <button class="btn small" onclick="ui.sampleHand()">Sample hand</button>
           <button class="btn small" onclick="ui.exportDeck()">Export</button>
           <button class="btn small" onclick="ui.buyMissing()">Buy missing</button>
           <button class="btn small" onclick="ui.labFromDeck()">Open in Deck Lab</button>
@@ -95,6 +106,14 @@
             <div class="eyebrow">Composition</div>
             <div class="color-bar" id="colorBar"></div>
             <div class="breakdown" id="breakdown"></div>
+          </div>
+          <div class="panel mb">
+            <div class="spread mb">
+              <div class="eyebrow" style="margin:0">Versions</div>
+              <button class="btn small ghost" onclick="ui.saveVersion()"
+                      title="Record the deck as it stands right now">Save now</button>
+            </div>
+            <div id="versions"></div>
           </div>
           <div class="panel">
             <div class="eyebrow">Notes</div>
@@ -160,7 +179,8 @@
       <div class="head">
         <div>
           <h2>Deck Lab</h2>
-          <div class="note">Build a prompt with your deck and collection, take it to Claude, bring the answer back.</div>
+          <div class="note">Build a prompt with your deck and collection, take it to Claude, bring the answer back —
+            or add a key in Settings and let the app make the call itself.</div>
         </div>
       </div>
 
@@ -173,6 +193,7 @@
                title="Off by default so the prompt only lists cards you can actually add. Turn on to include cards outside the commander's colors — useful when asking whether to switch commanders.">
           <input type="checkbox" id="labIncludeOff" style="width:auto"> Include off-color
         </label>
+        <button class="btn primary" id="labClaudeBtn" onclick="ui.labClaude()">Ask Claude</button>
         <button class="btn" id="labLocalBtn" onclick="ui.labLocal()">Ask local model</button>
       </div>
 
@@ -252,15 +273,42 @@
       <div class="head">
         <div>
           <h2>Settings</h2>
-          <div class="note">Where your data lives, and an optional local model for Deck Lab.</div>
+          <div class="note">Where your data lives, and the models Deck Lab can ask directly.</div>
         </div>
       </div>
 
       <div class="panel" style="max-width:600px">
-        <div class="eyebrow">Local model</div>
+        <div class="eyebrow">Claude API key</div>
         <p class="small muted mb">
-          Point this at any OpenAI-compatible server running on your machine — Ollama,
-          LM Studio, or llama.cpp. Leave it blank to use the copy-and-paste flow instead.
+          With a key from <a href="https://console.anthropic.com/settings/keys"
+          target="_blank" rel="noreferrer">console.anthropic.com</a>, Deck Lab can ask
+          Claude itself instead of handing you a prompt to paste. The key is kept in
+          your own database and only ever sent to Anthropic, and the calls are billed
+          to your account.
+        </p>
+        <label class="field">
+          <span>API key</span>
+          <input type="password" id="setClaudeKey" spellcheck="false" autocomplete="off">
+        </label>
+        <div class="row mb">
+          <span class="small faint grow" id="claudeKeyState"></span>
+          <button class="btn small ghost" id="claudeKeyClear"
+                  onclick="ui.removeKey('claude_api_key')">Remove key</button>
+        </div>
+        <label class="field">
+          <span>Model</span>
+          <input type="text" id="setClaudeModel" spellcheck="false"
+                 placeholder="claude-opus-5">
+        </label>
+        <button class="btn primary" onclick="ui.saveSettings()">Save settings</button>
+      </div>
+
+      <div class="panel mt" style="max-width:600px">
+        <div class="eyebrow">Local or OpenAI-compatible model</div>
+        <p class="small muted mb">
+          Point this at any OpenAI-compatible server — Ollama, LM Studio, or llama.cpp
+          on your own machine, or a hosted service, which will want a key as well.
+          Leave it blank to use the copy-and-paste flow instead.
         </p>
         <label class="field">
           <span>Endpoint</span>
@@ -270,6 +318,15 @@
           <span>Model name</span>
           <input type="text" id="setModel" placeholder="llama3.1">
         </label>
+        <label class="field">
+          <span>API key (only for hosted servers)</span>
+          <input type="password" id="setLocalKey" spellcheck="false" autocomplete="off">
+        </label>
+        <div class="row mb">
+          <span class="small faint grow" id="localKeyState"></span>
+          <button class="btn small ghost" id="localKeyClear"
+                  onclick="ui.removeKey('local_api_key')">Remove key</button>
+        </div>
         <button class="btn primary" onclick="ui.saveSettings()">Save settings</button>
       </div>
 
@@ -303,8 +360,22 @@
       </div>
 
       <div class="panel mt" style="max-width:600px">
+        <div class="eyebrow">Backup and export</div>
+        <p class="small muted mb">
+          The database copy is a snapshot taken through SQLite itself, so it's safe
+          to take while the app is running — unlike copying the file by hand. The CSV
+          uses the same columns ManaBox exports, so it can be imported straight back.
+        </p>
+        <div class="row">
+          <button class="btn" onclick="ui.backupDb()">Download database backup</button>
+          <button class="btn" onclick="ui.exportCollection()">Export collection CSV</button>
+        </div>
+      </div>
+
+      <div class="panel mt" style="max-width:600px">
         <div class="eyebrow">Danger zone</div>
-        <p class="small muted mb">Removes every deck, card, and note. Your CSV files are untouched.</p>
+        <p class="small muted mb">Removes every deck, card, note, and saved deck version.
+          Your CSV files are untouched — take a backup above first if you're unsure.</p>
         <button class="btn danger" onclick="ui.resetAll()">Erase all data</button>
       </div>
     </section>
