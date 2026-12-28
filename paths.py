@@ -1,9 +1,7 @@
-"""Where things live, whether running from source or from a bundled exe.
+"""Where things live, whether running from source or from an installed copy.
 
-PyInstaller unpacks bundled files to a temporary folder that is wiped on exit,
-so the database must live somewhere durable and user-writable instead. Keeping
-it out of the program folder also means the exe can sit in a synced folder
-(OneDrive, Dropbox) and be replaced on update without touching anyone's data.
+Updating replaces the whole program folder, so an installed copy keeps its
+database in a separate per-user folder that updates never touch.
 
 The data folder can also be moved. config.json records where it went, and that
 file always stays in the default location -- it's the one spot we can look
@@ -16,13 +14,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 
 # Set this to a URL serving a JSON file like {"version": "1.3.0", "url": "..."}
 # to have the app tell people when a newer build is available. Empty disables it.
 UPDATE_MANIFEST_URL = ""
 
-FROZEN = getattr(sys, "frozen", False)
+# build.ps1 puts this marker beside the code in the copy it packages.
+INSTALLED = (Path(__file__).parent / "installed.txt").exists()
 
 # Resolved once and reused; set_data_dir() clears it. _note carries the reason
 # when a configured folder was skipped, so the UI can say why.
@@ -32,15 +31,12 @@ _note = None
 
 def resource_dir() -> Path:
     """Read-only files shipped with the app (the static folder)."""
-    if FROZEN:
-        # PyInstaller sets _MEIPASS to the temporary unpack location.
-        return Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
     return Path(__file__).parent
 
 
 def default_data_dir() -> Path:
     """Where the database lives unless someone moved it."""
-    if FROZEN:
+    if INSTALLED:
         if sys.platform == "win32":
             base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
         elif sys.platform == "darwin":

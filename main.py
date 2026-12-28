@@ -1,9 +1,7 @@
-"""Entry point for the bundled app.
+"""Entry point for the installed app, started by the Start menu shortcut.
 
-PyInstaller freezes this file. It differs from run.py in two ways that matter:
-uvicorn gets the app object directly rather than an import string (the string
-form relies on re-importing the module, which doesn't exist inside a bundle),
-and it finds a free port instead of failing when 8000 is taken.
+It differs from run.py in that it finds a free port instead of failing when
+8000 is taken, and stops by itself once the last page is closed.
 """
 
 import io
@@ -32,8 +30,8 @@ STARTUP_GRACE = 180
 
 
 def ensure_std_streams():
-    """A windowed (console=False) PyInstaller build leaves sys.stdin/stdout/
-    stderr set to None. Anything that touches them then dies -- uvicorn's log
+    """pythonw.exe has no console, so it leaves sys.stdin/stdout/stderr set
+    to None. Anything that touches them then dies -- uvicorn's log
     formatter calls sys.stdout.isatty(), our own print() writes to stdout, and
     the error fallback calls input(). Point the missing streams at os.devnull so
     all of that becomes a harmless no-op instead of a crash."""
@@ -73,7 +71,7 @@ def open_when_ready(url, port):
 def watch_for_empty(server):
     """Stop the server once every browser page holding it open has gone.
 
-    Closing the browser can't reach the exe on its own -- it is a separate
+    Closing the browser can't reach the server on its own -- it is a separate
     process that happens to be serving one -- so each open page keeps an
     /api/alive stream open and this thread watches the count.
     """
@@ -109,7 +107,7 @@ def main():
     port = free_port()
     url = f"http://127.0.0.1:{port}"
 
-    # flush=True matters: the frozen console window otherwise stays blank
+    # flush=True matters: a console window otherwise stays blank
     # until the buffer fills, which looks like a hang.
     print(f"\n  Deck Manager {paths.VERSION}", flush=True)
     print(f"  Open {url} in your browser if it doesn't appear on its own.", flush=True)
@@ -129,7 +127,7 @@ def main():
         pass
     except Exception as exc:  # noqa: BLE001 - keep the console open to show why
         print(f"\n  The server stopped: {exc}")
-        # No console (windowed build) means no one to press Enter, and stdin is
+        # No console (pythonw.exe) means no one to press Enter, and stdin is
         # the devnull stand-in -- input() would just raise EOFError, so skip it.
         if sys.stdin.isatty():
             input("  Press Enter to close.")

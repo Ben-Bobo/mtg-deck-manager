@@ -144,35 +144,34 @@ Keys are stored in your own database alongside everything else, and are never
 sent back to the browser — the Settings form reports only whether one is saved,
 and replaces it when you type a new one.
 
-## Building the executable
+## Building the installer
 
-Pushing a tag builds and publishes automatically. To build locally on Windows:
+Pushing a tag builds and publishes automatically. To build locally on Windows,
+install [Inno Setup 6](https://jrsoftware.org/isdl.php) and run:
 
 ```bash
-pip install -r requirements.txt pyinstaller
-pyinstaller DeckManager.spec
+powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-The build lands in `dist/DeckManager/`. PyInstaller cannot cross-compile, so a
-Windows build has to be made on Windows.
+That writes `dist/DeckManager-Setup.exe`. Python isn't needed: the script
+downloads the one it ships.
 
-To wrap it in the installer, install [Inno Setup 6](https://jrsoftware.org/isdl.php)
-and run `ISCC /DAppVersion=1.2.3 installer.iss` with the version from `paths.py`.
-That writes `dist/DeckManager-Setup.exe`.
+The installed app is the plain source, run by python.org's own Python, whose exe
+is signed by the Python Software Foundation. Up to v1.7.1 it was a PyInstaller
+exe, unsigned and different in every release, and Windows Defender twice
+quarantined it as `Trojan:Win32/Wacatac.B!ml`, a machine-learning verdict rather
+than a signature match. The build fails if an unsigned exe ends up in the app.
+The installer itself is still unsigned, which is why SmartScreen asks about it.
 
-It is a one-dir build on purpose. A one-file build unpacks itself into `%TEMP%`
-at launch and runs from there, which Windows Defender's behavioural classifier
-reads as dropper behaviour — v1.5.0 shipped that way and was quarantined as
-`Trojan:Win32/Wacatac.B!ml`, a machine-learning verdict rather than a signature
-match. Loading libraries from beside the exe avoids the whole category. Leave
-`upx=False`: compression makes antivirus false positives worse.
+The libraries are pinned by hash in `requirements.lock`, so a release contains
+only the changes made on purpose. After changing `requirements.txt`, or to pick
+up library updates, regenerate it with the same Python version as `build.ps1`,
+on Windows:
 
-Signing the exe is the only complete fix, for both this and the SmartScreen
-prompt, but an Authenticode certificate is a recurring cost. If a build does get
-flagged, report it at
-<https://www.microsoft.com/en-us/wdsi/filesubmission> as a developer claiming an
-incorrect detection; that clears it for everyone downloading, usually within a
-few days.
+```bash
+pip install pip-tools
+pip-compile --generate-hashes --upgrade --output-file requirements.lock requirements.txt
+```
 
 ## Releasing a new version
 
@@ -206,11 +205,11 @@ URLs at the top of this file.
 
 | File | Purpose |
 | --- | --- |
-| `main.py` | Entry point for the bundled exe |
+| `main.py` | Entry point for the installed app |
 | `run.py` | Entry point when running from source |
 | `app.py` | HTTP routes |
 | `db.py` | SQLite schema, migrations, and queries |
-| `paths.py` | Version, and where files live when frozen |
+| `paths.py` | Version, and where files live |
 | `updates.py` | GitHub release check |
 | `importer.py` | Reading card files and lists, and merging re-imports |
 | `rules.py` | Commanders and deck legality |
@@ -219,14 +218,15 @@ URLs at the top of this file.
 | `scryfall.py` | Card data fetching and caching |
 | `lab.py` | Deck Lab prompts and suggestion parsing |
 | `static/` | The web interface |
-| `DeckManager.spec` | PyInstaller build config |
+| `build.ps1` | Builds the installer |
+| `requirements.lock` | Exact library versions the build ships |
 | `installer.iss` | Inno Setup installer config |
 | `.github/workflows/build.yml` | CI build and release |
 
 ## Backing up
 
 Everything is in one SQLite file. From source it is `data/collection.db`; from
-the exe it is `%LOCALAPPDATA%\DeckManager\collection.db`.
+the installed app it is `%LOCALAPPDATA%\DeckManager\collection.db`.
 
 **Settings → Backup and export** has two downloads:
 
