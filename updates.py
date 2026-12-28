@@ -60,14 +60,14 @@ def check(force=False):
                 result["notes"] = (data.get("body") or "").strip()[:600] or None
                 result["release_url"] = data.get("html_url")
 
-                # Prefer the attached exe; fall back to the release page.
-                exe = next(
+                # Prefer the attached installer; fall back to the release page.
+                asset = next(
                     (a for a in (data.get("assets") or [])
                      if (a.get("name") or "").lower().endswith(".exe")),
                     None,
                 )
                 result["download_url"] = (
-                    (exe or {}).get("browser_download_url") or data.get("html_url")
+                    (asset or {}).get("browser_download_url") or data.get("html_url")
                 )
                 result["update_available"] = _as_tuple(tag) > _as_tuple(paths.VERSION)
 

@@ -14,16 +14,18 @@ whichever model you point the Deck Lab at.
 
 ## For anyone who just wants to use it
 
-Download `DeckManager.exe` from
+Download `DeckManager-Setup.exe` from
 [the latest release](https://github.com/Ben-Bobo/mtg-deck-manager/releases/latest)
-and double-click it. A browser window opens. There's nothing to install.
+and run it. It installs for your user account only, so it doesn't need admin
+rights, and adds Deck Manager to the Start menu. The app opens in your browser.
 
 Windows will likely show **"Windows protected your PC"** the first time. That's
 SmartScreen reacting to an unsigned program, not a virus warning. Click
 **More info**, then **Run anyway**. It only asks once.
 
 Your collection is saved in `%LOCALAPPDATA%\DeckManager`, which is separate from
-the program itself, so replacing the exe with a newer one never touches your data.
+the program itself, so installing a newer version over the old one, or uninstalling, never touches
+your data.
 
 ## Running from source
 
@@ -112,8 +114,26 @@ pip install -r requirements.txt pyinstaller
 pyinstaller DeckManager.spec
 ```
 
-The exe lands in `dist/`. PyInstaller cannot cross-compile, so a Windows exe has
-to be built on Windows.
+The build lands in `dist/DeckManager/`. PyInstaller cannot cross-compile, so a
+Windows build has to be made on Windows.
+
+To wrap it in the installer, install [Inno Setup 6](https://jrsoftware.org/isdl.php)
+and run `ISCC /DAppVersion=1.2.3 installer.iss` with the version from `paths.py`.
+That writes `dist/DeckManager-Setup.exe`.
+
+It is a one-dir build on purpose. A one-file build unpacks itself into `%TEMP%`
+at launch and runs from there, which Windows Defender's behavioural classifier
+reads as dropper behaviour — v1.5.0 shipped that way and was quarantined as
+`Trojan:Win32/Wacatac.B!ml`, a machine-learning verdict rather than a signature
+match. Loading libraries from beside the exe avoids the whole category. Leave
+`upx=False`: compression makes antivirus false positives worse.
+
+Signing the exe is the only complete fix, for both this and the SmartScreen
+prompt, but an Authenticode certificate is a recurring cost. If a build does get
+flagged, report it at
+<https://www.microsoft.com/en-us/wdsi/filesubmission> as a developer claiming an
+incorrect detection; that clears it for everyone downloading, usually within a
+few days.
 
 ## Releasing a new version
 
@@ -126,7 +146,7 @@ git tag v1.3.0
 git push origin v1.3.0
 ```
 
-GitHub Actions builds the exe on a Windows runner and publishes a release with
+GitHub Actions builds the installer on a Windows runner and publishes a release with
 the file attached. Anyone running an older copy sees an update banner the next
 time they open the app.
 
@@ -158,6 +178,7 @@ URLs at the top of this file.
 | `lab.py` | Deck Lab prompts and suggestion parsing |
 | `static/` | The web interface |
 | `DeckManager.spec` | PyInstaller build config |
+| `installer.iss` | Inno Setup installer config |
 | `.github/workflows/build.yml` | CI build and release |
 
 ## Backing up

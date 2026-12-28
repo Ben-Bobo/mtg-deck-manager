@@ -38,18 +38,24 @@ jobs:
       - name: Build the executable
         run: pyinstaller DeckManager.spec
 
-      - name: Confirm the exe was produced
+      # One-dir build: the exe sits in a folder with its libraries. Wrap it in an
+      # installer so the release stays a single download.
+      - name: Build the installer
         run: |
-          if (-not (Test-Path dist/DeckManager.exe)) { throw "DeckManager.exe was not built" }
-          $size = (Get-Item dist/DeckManager.exe).Length / 1MB
-          Write-Host ("Built DeckManager.exe ({0:N1} MB)" -f $size)
+          if (-not (Test-Path dist/DeckManager/DeckManager.exe)) { throw "DeckManager.exe was not built" }
+          choco install innosetup --no-progress -y
+          $version = python -c "import paths; print(paths.VERSION)"
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          $size = (Get-Item dist/DeckManager-Setup.exe).Length / 1MB
+          Write-Host ("Built DeckManager-Setup.exe {0} ({1:N1} MB)" -f $version, $size)
 
       # Every push gets a downloadable build, kept for 30 days.
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: DeckManager-windows
-          path: dist/DeckManager.exe
+          path: dist/DeckManager-Setup.exe
           retention-days: 30
 
       # Only tags starting with v become public releases.
@@ -57,5 +63,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/DeckManager.exe
+          files: dist/DeckManager-Setup.exe
           generate_release_notes: true
