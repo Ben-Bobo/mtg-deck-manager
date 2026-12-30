@@ -479,6 +479,20 @@ def printings(name):
         } for c in resp.json().get("data", [])]
 
 
+def collection(client, ids):
+    """Yield raw Scryfall cards for a list of ids, in paced batches."""
+    for start in range(0, len(ids), BATCH_SIZE):
+        body = {"identifiers": [{"id": i} for i in ids[start:start + BATCH_SIZE]]}
+        for attempt in range(4):
+            _throttle()
+            resp = client.post(f"{API}/cards/collection", json=body)
+            if resp.status_code != 429:
+                break
+            time.sleep(1 + attempt)
+        resp.raise_for_status()
+        yield from resp.json().get("data", [])
+
+
 def fetch(scryfall_id):
     """Cache one exact printing. Returns its card row, or None."""
     row = db.query_one("SELECT * FROM cards WHERE scryfall_id = ? AND enriched = 1",

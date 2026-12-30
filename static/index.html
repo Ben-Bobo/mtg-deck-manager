@@ -27,6 +27,8 @@
       <button data-view="decks" class="on"><span class="glyph">◆</span> Decks</button>
       <button data-view="collection"><span class="glyph">▤</span> Collection</button>
       <button data-view="wishlist"><span class="glyph">♡</span> Wishlist</button>
+      <button data-view="friends"><span class="glyph">⇄</span> Friends</button>
+      <button data-view="play"><span class="glyph">⚔</span> Play</button>
       <button data-view="stats"><span class="glyph">◫</span> Stats</button>
       <button data-view="lab"><span class="glyph">✳</span> Deck Lab</button>
       <button data-view="import"><span class="glyph">↥</span> Import</button>
@@ -73,11 +75,13 @@
           <h2 id="deckName">Deck</h2>
           <div class="note" id="deckSub"></div>
         </div>
-        <div class="row">
+        <div class="row wrap">
           <button class="btn small" onclick="ui.renameDeck()">Rename</button>
           <button class="btn small" onclick="ui.copyDeck()">Duplicate</button>
           <button class="btn small" onclick="ui.sampleHand()">Sample hand</button>
           <button class="btn small" onclick="ui.findCombos()">Combos</button>
+          <button class="btn small" onclick="ui.deckTokens()">Tokens</button>
+          <button class="btn small" onclick="ui.shareDeck()">Share</button>
           <button class="btn small" onclick="ui.exportDeck()">Export</button>
           <button class="btn small" onclick="ui.buyMissing()">Buy missing</button>
           <button class="btn small" onclick="ui.labFromDeck()">Open in Deck Lab</button>
@@ -101,10 +105,15 @@
             <button class="btn" onclick="ui.addCard()">Add</button>
             <button class="btn primary" onclick="ui.pasteList()">Paste a list</button>
           </div>
+          <div id="deckFeedback"></div>
           <div id="deckCards"></div>
         </div>
 
         <aside>
+          <div class="panel mb">
+            <div class="eyebrow">Report card</div>
+            <div id="deckReport"></div>
+          </div>
           <div class="panel mb">
             <div class="eyebrow">Mana curve</div>
             <div class="curve" id="curve"></div>
@@ -206,6 +215,74 @@
       <div id="wishBody"></div>
     </section>
 
+    <!-- ========================================================= FRIENDS -->
+    <section id="view-friends" class="view hidden">
+      <div class="head">
+        <div>
+          <h2>Friends</h2>
+          <div class="note">Swap codes to see trades, compare decks and suggest changes. Nothing goes online.</div>
+        </div>
+        <div class="row wrap">
+          <button class="btn" onclick="ui.openCodeDialog()">Open a code</button>
+          <button class="btn primary" onclick="ui.shareMine()">Share mine</button>
+        </div>
+      </div>
+      <input type="file" id="codeFile" accept=".dmshare,.txt" class="hidden">
+      <datalist id="friendNames"></datalist>
+      <div class="deck-layout">
+        <div><div id="friendFeedback"></div><div id="friendList"></div></div>
+        <aside>
+          <div class="panel mb">
+            <label class="field" style="margin:0"><span>Your name, as friends see it</span>
+              <input type="text" id="myName" maxlength="60" onchange="ui.saveMyName()"></label>
+          </div>
+          <div class="panel">
+            <div class="eyebrow">Lent and borrowed</div>
+            <div id="loanList" class="mb"></div>
+            <div class="row mb">
+              <select id="loanWay"><option value="lent">I lent</option><option value="borrowed">I borrowed</option></select>
+              <input type="number" id="loanQty" value="1" min="1" max="999" class="qty-input" title="How many">
+            </div>
+            <input type="text" id="loanCard" class="mb" placeholder="Card name">
+            <input type="text" id="loanFriend" class="mb" list="friendNames" placeholder="Friend">
+            <button class="btn" onclick="ui.addLoan()">Add</button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ============================================================ PLAY -->
+    <section id="view-play" class="view hidden">
+      <div class="head" id="playHead">
+        <div>
+          <h2>Play</h2>
+          <div class="note">Track a game at the table, or log one you've finished.</div>
+        </div>
+      </div>
+      <div id="playLive" class="hidden"></div>
+      <div id="playHome">
+        <div class="panel mb">
+          <div class="spread mb"><div class="eyebrow" style="margin:0">New game</div>
+            <div class="row small"><span class="faint">Players</span>
+              <button class="btn small" aria-label="One fewer player" onclick="ui.setSeats(-1)">−</button>
+              <button class="btn small" aria-label="One more player" onclick="ui.setSeats(1)">+</button></div></div>
+          <datalist id="seatNames"></datalist>
+          <div id="seats"></div>
+          <div id="tableCheck" class="small mb"></div>
+          <div class="row wrap">
+            <label class="row small faint">Starting life
+              <input type="number" id="startLife" value="40" min="1" max="999" class="qty-input"></label>
+            <button class="btn primary" onclick="ui.startLive()">Start tracking</button>
+            <button class="btn" onclick="ui.logOnly()">Just log a result</button>
+          </div>
+        </div>
+        <div class="two-col">
+          <div class="panel"><div class="eyebrow">Standings</div><div id="playStandings"></div></div>
+          <div class="panel"><div class="eyebrow">Games</div><div id="playMatches"></div></div>
+        </div>
+      </div>
+    </section>
+
     <!-- =========================================================== STATS -->
     <section id="view-stats" class="view hidden">
       <div class="head">
@@ -293,23 +370,24 @@
       <div class="head">
         <div>
           <h2>Import</h2>
-          <div class="note">ManaBox, Moxfield and Archidekt exports, or a plain list of cards.</div>
+          <div class="note">ManaBox, Moxfield and Archidekt exports, a plain list of cards, or a Deck Manager backup.</div>
         </div>
       </div>
 
       <div class="panel mb" style="max-width:640px">
         <div class="drop" id="drop" onclick="document.getElementById('csvFile').click()">
           <div class="gold" style="font-size:22px">↥</div>
-          <div class="mt"><b>Drop a CSV or text file here</b></div>
+          <div class="mt"><b>Drop a CSV, text file or backup here</b></div>
           <div class="faint small mt">or click to pick a file</div>
         </div>
-        <input type="file" id="csvFile" accept=".csv,.txt" class="hidden">
+        <input type="file" id="csvFile" accept=".csv,.txt,.db,.dmshare" class="hidden">
 
         <div class="small faint mt">
           A ManaBox export replaces the collection and refreshes its deck binders.
           Changes you made here are kept, unless the new file has a different count for
-          that card. For any other file you choose what happens. Decks you built inside
-          this app are never touched.
+          that card. For any other list you choose what happens. Decks you built inside
+          this app are never touched, except by a backup (.db), which replaces everything
+          after asking.
         </div>
         <button class="btn small mt" onclick="ui.pasteCards()">Paste a list instead</button>
       </div>
@@ -333,11 +411,16 @@
       <div class="head">
         <div>
           <h2>Settings</h2>
-          <div class="note">Where your data lives, and the models Deck Lab can ask directly.</div>
+          <div class="note">How the app looks, where your data lives, and the models Deck Lab can ask directly.</div>
         </div>
       </div>
 
       <div class="panel" style="max-width:600px">
+        <div class="eyebrow">Theme</div>
+        <div class="themes" id="themes"></div>
+      </div>
+
+      <div class="panel mt" style="max-width:600px">
         <div class="eyebrow">Claude API key</div>
         <p class="small muted mb">
           With a key from <a href="https://console.anthropic.com/settings/keys"
@@ -451,10 +534,13 @@
           The database copy is a snapshot taken through SQLite itself, so it's safe
           to take while the app is running — unlike copying the file by hand. The CSV
           uses the same columns ManaBox exports, so it can be imported straight back.
+          API keys aren't included in either.
         </p>
-        <div class="row">
+        <div class="row" style="flex-wrap:wrap">
           <button class="btn" onclick="ui.backupDb()">Download database backup</button>
+          <button class="btn" onclick="document.getElementById('backupFile').click()">Restore from backup</button>
           <button class="btn" onclick="ui.exportCollection()">Export collection CSV</button>
+          <input type="file" id="backupFile" accept=".db" class="hidden">
         </div>
       </div>
 
@@ -474,5 +560,8 @@
 
 <script src="/static/markdown.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/friends.js"></script>
+<script src="/static/play.js"></script>
+<script src="/static/start.js"></script>
 </body>
 </html>

@@ -4,6 +4,8 @@ https://commanderspellbook.com -- a public API that takes card names and needs
 no key. Only names are sent: not quantities owned, prices, or deck titles.
 """
 
+import re
+
 import httpx
 
 import db
@@ -48,20 +50,49 @@ def _shape(variant, have, owned):
     }
 
 
-def find(deck_id):
+# What makes a combo one the brackets care about, rather than a nice synergy.
+_ENDS_GAME = re.compile(r"infinite|wins? the game|loses? the game", re.I)
+
+
+def _deck_names(deck_id):
     leaders = {c["name"] for c in rules.commanders(deck_id)}
     names = [r["name"] for r in db.query(
         """SELECT DISTINCT COALESCE(c.name, dc.name) AS name
            FROM deck_cards dc LEFT JOIN cards c ON c.scryfall_id = dc.scryfall_id
            WHERE dc.deck_id = ? AND COALESCE(dc.category, '') != 'maybe'
            ORDER BY name""", (deck_id,))]
+    return leaders, names
+
+
+def _key(leaders, names):
+    return tuple(sorted(leaders)), tuple(n for n in names if n not in leaders)
+
+
+def two_card(deck_id):
+    """Two-card combos in the deck, or None if it hasn't been looked up as it
+    stands. Reads what find() cached, so it never sends anything itself."""
+    results = _cache.get(_key(*_deck_names(deck_id)))
+    if results is None:
+        return None
+    found = []
+    for variant in results.get("included") or []:
+        uses = variant.get("uses") or []
+        features = [p["feature"]["name"] for p in variant.get("produces") or []]
+        if (sum(u.get("quantity") or 1 for u in uses) == 2 and not variant.get("requires")
+                and any(_ENDS_GAME.search(f) for f in features)):
+            found.append([u["card"]["name"] for u in uses])
+    return found
+
+
+def find(deck_id):
+    leaders, names = _deck_names(deck_id)
     main = [n for n in names if n not in leaders]
     if not names:
         raise ComboError("This deck is empty.")
     if len(main) > 600:
         raise ComboError("That's too many different cards to check at once.")
 
-    key = (tuple(sorted(leaders)), tuple(main))
+    key = _key(leaders, names)
     if key not in _cache:
         try:
             resp = httpx.post(API, headers=HEADERS, timeout=45, json={

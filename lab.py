@@ -23,6 +23,7 @@ import anthropic
 import httpx
 
 import db
+import report
 import roles
 import rules
 
@@ -130,6 +131,7 @@ def build_prompt(deck_id, question, include_collection=True,
     counts = ", ".join(f"{r['label'].lower()} {r['n']} (aim for about {r['target']})"
                        for r in roles.tally(cards))
     lines.append(f"Rough role counts, estimated from card text: {counts}")
+    lines += report.for_prompt(deck)
 
     lines += ["", f"### Decklist ({total} cards)"]
 

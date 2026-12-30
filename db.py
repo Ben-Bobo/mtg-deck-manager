@@ -4,6 +4,7 @@ import json
 import shutil
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 import paths
@@ -192,6 +193,61 @@ CREATE TABLE IF NOT EXISTS games (
 );
 
 CREATE INDEX IF NOT EXISTS idx_games_deck ON games(deck_id, played_on DESC);
+
+-- What friends last shared. `data` is a payload share.clean() has checked.
+CREATE TABLE IF NOT EXISTS friends (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    share_id  TEXT NOT NULL UNIQUE,
+    name      TEXT NOT NULL,
+    data      TEXT NOT NULL,
+    shared_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS loans (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    friend      TEXT NOT NULL,
+    direction   TEXT NOT NULL,         -- 'lent' | 'borrowed'
+    name        TEXT NOT NULL,
+    scryfall_id TEXT,
+    quantity    INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT DEFAULT CURRENT_TIMESTAMP,
+    returned_at TEXT
+);
+
+-- Changes a friend suggested for a deck. Each one in `changes` has a status.
+CREATE TABLE IF NOT EXISTS feedback (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid        TEXT NOT NULL UNIQUE,
+    deck_id    INTEGER NOT NULL,
+    friend     TEXT NOT NULL,
+    note       TEXT DEFAULT '',
+    changes    TEXT NOT NULL,
+    done       INTEGER DEFAULT 0,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    FOREIGN KEY (deck_id) REFERENCES decks(id) ON DELETE CASCADE
+);
+
+-- A whole table's game. Your own decks in it also get a row in `games`.
+CREATE TABLE IF NOT EXISTS matches (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid       TEXT NOT NULL UNIQUE,
+    played_on TEXT NOT NULL,
+    turns     INTEGER,
+    minutes   INTEGER,
+    notes     TEXT DEFAULT '',
+    players   TEXT NOT NULL
+);
+
+-- The game being tracked now, if any. Kept here so a refresh can't lose it.
+CREATE TABLE IF NOT EXISTS live_game (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS card_tokens (
+    scryfall_id TEXT PRIMARY KEY,
+    tokens      TEXT NOT NULL
+);
 """
 
 # Price of one owned copy (tables ci and c), by its finish. A finish Scryfall
@@ -310,7 +366,13 @@ def relocate(new_dir):
 NEW_COLUMNS = {
     "cards": [("fetched_at", "TEXT"), ("price_usd_foil", "TEXT"),
               ("price_usd_etched", "TEXT")],
+    "decks": [("bracket", "INTEGER")],   # the player's own answer; see brackets.py
+    "games": [("match_id", "INTEGER")],  # set when it came from a playgroup game
 }
+
+# Stamped into the file so a backup from a newer app can be told apart. Raise it
+# when a change would make an older version misread the data.
+SCHEMA_VERSION = 1
 
 
 def _migrate(conn):
@@ -325,7 +387,115 @@ def init_db():
     conn = get_conn()
     conn.executescript(SCHEMA)
     _migrate(conn)
+    if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()
+
+
+# Settings holding a credential. They stay on the machine they were typed into.
+SECRET_SETTINGS = ("claude_api_key", "gemini_api_key", "local_api_key")
+
+SAFETY_COPIES = 3
+
+
+def _tables(conn, schema="main"):
+    return {r[0] for r in conn.execute(
+        f"SELECT name FROM {schema}.sqlite_master WHERE type = 'table' "
+        "AND name NOT LIKE 'sqlite_%'")}
+
+
+def snapshot(target):
+    """Write a consistent copy of the live database to `target`."""
+    dest = sqlite3.connect(target)
+    try:
+        get_conn().backup(dest)
+    finally:
+        dest.close()
+
+
+def snapshot_without_keys(target):
+    """A snapshot that is safe to hand around: the API keys are taken out."""
+    snapshot(target)
+    dest = sqlite3.connect(target)
+    try:
+        dest.execute("PRAGMA journal_mode=DELETE")
+        dest.executemany("DELETE FROM settings WHERE key = ?",
+                         [(k,) for k in SECRET_SETTINGS])
+        dest.commit()
+        # Deleting only marks the space free; this rewrites the file without it.
+        dest.execute("VACUUM")
+    finally:
+        dest.close()
+
+
+def inspect_backup(path):
+    """Check a file is a backup this version can read, and say what's in it."""
+    with open(path, "rb") as f:
+        if f.read(16) != b"SQLite format 3\0":
+            raise ValueError("That isn't a Deck Manager backup.")
+    conn = sqlite3.connect(path)
+    try:
+        if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise ValueError("That backup is damaged and can't be read.")
+        if not {"cards", "collection_items", "decks", "deck_cards"} <= _tables(conn):
+            raise ValueError("That's a database, but not one from Deck Manager.")
+        if conn.execute("PRAGMA user_version").fetchone()[0] > SCHEMA_VERSION:
+            raise ValueError("That backup is from a newer version of Deck Manager. "
+                             "Update this one first.")
+        return {
+            "decks": conn.execute("SELECT COUNT(*) FROM decks").fetchone()[0],
+            "copies": conn.execute(
+                "SELECT COALESCE(SUM(quantity), 0) FROM collection_items").fetchone()[0],
+        }
+    except sqlite3.DatabaseError:
+        raise ValueError("That backup is damaged and can't be read.") from None
+    finally:
+        conn.close()
+
+
+def restore(path):
+    """Replace everything here with a backup's contents. Returns the safety copy.
+
+    Rows are copied into the existing tables, in one transaction, rather than
+    swapping the file: other threads have it open, and it means a backup from
+    before a column existed needs no migrating.
+    """
+    inspect_backup(path)
+    folder = db_path().parent
+    safety = folder / f"before-restore-{time.strftime('%Y%m%d-%H%M%S')}.db"
+    snapshot(safety)
+    for old in sorted(folder.glob("before-restore-*.db"))[:-SAFETY_COPIES]:
+        old.unlink(missing_ok=True)
+
+    marks = ",".join("?" * len(SECRET_SETTINGS))
+    conn = get_conn()
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    conn.execute("ATTACH DATABASE ? AS src", (str(path),))
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        theirs = _tables(conn, "src")
+        for table in sorted(_tables(conn)):
+            # Keys saved here win over any in the file, which older backups had.
+            conn.execute(f"DELETE FROM main.{table}" + (
+                f" WHERE NOT (key IN ({marks}) AND COALESCE(value, '') != '')"
+                if table == "settings" else ""),
+                SECRET_SETTINGS if table == "settings" else ())
+            if table not in theirs:
+                continue
+            have = {r["name"] for r in conn.execute(f"PRAGMA src.table_info({table})")}
+            columns = ", ".join(r["name"] for r in conn.execute(
+                f"PRAGMA main.table_info({table})") if r["name"] in have)
+            conn.execute(f"INSERT OR IGNORE INTO main.{table} ({columns}) "
+                         f"SELECT {columns} FROM src.{table}")
+        conn.commit()
+    except sqlite3.Error as exc:
+        conn.rollback()
+        raise ValueError(f"Couldn't restore that backup, so nothing was changed: {exc}") from exc
+    finally:
+        conn.execute("DETACH DATABASE src")
+        conn.execute("PRAGMA foreign_keys=ON")
+    return safety
 
 
 def query(sql, params=()):

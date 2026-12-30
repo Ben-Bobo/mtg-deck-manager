@@ -22,13 +22,23 @@ const state = {
   cardCopies: [],
   wish: [],
   importFile: null,
+  restoreFile: null,
+  report: null,
 };
 
 const COLORS = ['W', 'U', 'B', 'R', 'G', 'C'];
-const MANA_HEX = {
-  W: '#f0e3c2', U: '#6fa3dc', B: '#a293ab',
-  R: '#d76f57', G: '#63a377', C: '#8b9199',
-};
+// Defined in style.css, where a theme can adjust them.
+const MANA_HEX = Object.fromEntries(COLORS.map((c) => [c, `var(--mana-${c.toLowerCase()})`]));
+
+// Each has a matching [data-theme] block in style.css.
+const THEMES = [
+  ['slate', 'Slate', 'Grey and gold'],
+  ['plains', 'Plains', 'Light parchment'],
+  ['island', 'Island', 'Deep blue'],
+  ['swamp', 'Swamp', 'Black and violet'],
+  ['mountain', 'Mountain', 'Ember red'],
+  ['forest', 'Forest', 'Dark green'],
+];
 
 // ------------------------------------------------------------------ helpers
 
@@ -129,6 +139,8 @@ const ui = {
     if (view === 'decks') this.loadDecks();
     if (view === 'collection') this.loadCollection(true);
     if (view === 'wishlist') this.loadWishlist();
+    if (view === 'friends') this.loadFriends();
+    if (view === 'play') this.loadPlay();
     if (view === 'stats') this.loadStats();
     if (view === 'lab') this.loadLab();
     if (view === 'import') this.pollEnrich();
@@ -213,7 +225,7 @@ const ui = {
         <h3>${esc(d.name)}</h3>
         <div class="cmdr">${d.commander ? esc(d.commander) : '<span class="faint">No commander set</span>'}</div>
         <div class="meta">
-          <span>${flag} cards${d.maybe_count ? ` · ${d.maybe_count} maybe` : ''}</span>
+          <span>${d.bracket ? `B${d.bracket} · ` : ''}${flag} cards${d.maybe_count ? ` · ${d.maybe_count} maybe` : ''}</span>
           <span>${d.wins || d.losses ? `${d.wins}–${d.losses} · ` : ''}${d.source === 'manabox' ? 'from CSV' : 'built here'}</span>
         </div>
       </div>`;
@@ -251,6 +263,8 @@ const ui = {
     this.renderCurve(s);
     this.renderBreakdown(s);
     this.renderRoles(d);
+    this.loadReport(id);
+    this.loadFeedback(id);
     this.checkLegality(id);
     this.loadGames(id);
     this.loadVersions(id);
@@ -290,6 +304,173 @@ const ui = {
         <div class="why">No Scryfall data yet — run a lookup on the Import screen.</div>`;
     }
     host.innerHTML = html + '</div>';
+  },
+
+  // --------------------------------------------------------- report card
+
+  async loadReport(deckId) {
+    const host = document.getElementById('deckReport');
+    if (!state.report || state.report.deckId !== deckId) {
+      state.report = null;
+      host.innerHTML = '<div class="faint small">Working it out…</div>';
+    }
+    let r;
+    try { r = await api(`/api/decks/${deckId}/report`); }
+    catch (e) {
+      if (state.deck.id === deckId) host.innerHTML = `<div class="faint small">${esc(e.message)}</div>`;
+      return;
+    }
+    if (state.deck.id !== deckId) return;   // another deck was opened meanwhile
+    state.report = { ...r, deckId };
+
+    const row = (part, label, value, note, cls = '') => `
+      <button class="report-row" onclick="ui.showReport('${part}')">
+        <span class="nm">${label}<span class="faint">${note}</span></span>
+        <b class="${cls}">${value}</b>
+      </button>`;
+    const grade = (g) => (g === 'A' || g === 'B' ? 'good' : g === 'C' ? 'fair' : 'poor');
+    const b = r.bracket, w = r.results;
+    let html = r.graded ? '' : `<div class="faint small mb">${esc(r.reason)}</div>`;
+    if (r.graded) {
+      html += row('consistency', 'Consistency', r.consistency.grade,
+        `${r.consistency.smooth}% smooth starts`, grade(r.consistency.grade));
+      html += row('balance', 'Balance', r.balance.grade, r.balance.short.length
+        ? `short on ${esc(r.balance.short[0].label.toLowerCase())}` : 'every role covered',
+        grade(r.balance.grade));
+      html += row('speed', 'Speed', r.speed.label, `average mana value ${r.speed.average}`);
+    }
+    if (state.deck.format === 'commander') {
+      html += row('bracket', 'Bracket', b.yours || (b.floor < 5 ? `${b.floor}+` : 5), b.yours
+        ? (b.too_low ? `the list says ${b.floor}${b.floor < 5 ? ' or higher' : ''}` : `${esc(b.yours_name)}, set by you`)
+        : b.floor === 1 ? 'nothing rules out 1 or 2' : `${esc(b.name)}${b.floor < 5 ? ' or higher' : ''}`,
+        b.too_low ? 'poor' : '');
+    }
+    html += row('results', 'Results', w.games ? `${w.rate}%` : '—',
+      w.games ? `${w.games} game${w.games === 1 ? '' : 's'} logged` : 'no games logged');
+    host.innerHTML = html;
+  },
+
+  showReport(part) {
+    const r = state.report;
+    if (!r) return;
+    const line = (k, v) => `<div class="r"><span>${k}</span><span>${v}</span></div>`;
+    if (part === 'bracket') return this.showBracket();
+
+    if (part === 'consistency') {
+      const c = r.consistency;
+      return this.modal(`<h3>Consistency: ${c.grade}</h3>
+        <p class="small muted">${esc(c.advice)}</p>
+        <div class="breakdown">
+          ${line('Smooth starts', `${c.smooth}%`)}
+          ${line('Short of mana by turn four', `${c.short}%`)}
+          ${line('Flooded by turn four', `${c.flooded}%`)}
+          ${line('First hands with two to five lands', `${c.playable}%`)}
+        </div>
+        <p class="faint small mt">From 3,000 simulated games. Short means fewer than four lands
+          and cheap ramp cards seen by turn four; flooded means seven lands or more. Hands outside
+          two to five lands are mulliganed. Colours, tapped lands and card draw aren't counted.</p>`);
+    }
+    if (part === 'balance') {
+      const b = r.balance;
+      return this.modal(`<h3>Balance: ${b.grade}</h3>
+        <p class="small muted">${b.short.length
+          ? `Below the usual amount of ${b.short.map((s) =>
+            `${esc(s.label.toLowerCase())} (${s.by} short)`).join(', ')}.`
+          : 'Every role meets the usual starting point.'}</p>
+        <div class="breakdown">${b.roles.map((x) =>
+          line(esc(x.label), `${x.n} / ${x.target}`)).join('')}</div>
+        <p class="faint small mt">Measured against rough Commander starting points, so a deck with
+          an unusual plan can score low and be fine. Roles are estimated from card text; open a
+          card to correct one.</p>`);
+    }
+    if (part === 'speed') {
+      const s = r.speed;
+      return this.modal(`<h3>Speed: ${s.label}</h3>
+        <p class="small muted">Not a grade. Slow decks win too, if the table is slow.</p>
+        <div class="breakdown">
+          ${line('Average mana value, without lands', s.average)}
+          ${line('Ramp costing two or less', s.cheap_ramp)}
+          ${s.commander_turn ? line('Commander usually castable by', s.commander_turn > s.last_turn
+            ? `after turn ${s.last_turn}` : `turn ${s.commander_turn}`) : ''}
+        </div>
+        <p class="faint small mt">The commander turn is the middle result of 3,000 simulated games.
+          It ignores colours and cost reductions.</p>`);
+    }
+    const w = r.results;
+    return this.modal(`<h3>Results</h3>
+      <div class="breakdown">
+        ${line('Won', w.win)}${line('Lost', w.loss)}${line('Drew', w.draw)}
+        ${w.games ? line('Win rate', `${w.rate}%`) : ''}
+      </div>
+      <p class="faint small mt">${w.games < 10
+        ? 'Log at least ten games before reading much into this. ' : ''}An even share of a
+        four-player table is 25%.</p>`);
+  },
+
+  showBracket() {
+    const b = state.report.bracket;
+    const cards = (list) => list.map((c) => (c.scryfall_id
+      ? `<button class="chip" onclick="ui.showCard('${esc(c.scryfall_id)}')">${esc(c.name)}</button>`
+      : `<span class="chip">${esc(c.name)}</span>`)).join('');
+    const holding = b.reasons.filter((r) => r.floor === b.floor && b.floor > 1);
+
+    this.modal(`<h3>${b.floor === 1 ? 'Fits any bracket' : `Bracket ${b.floor}${b.floor < 5 ? ' or higher' : ''}`}</h3>
+      <p class="small muted">${b.floor === 1
+        ? `Nothing in the list rules out bracket 1 or 2. Bracket 1 is for theme decks that
+           aren't built to win, so most decks like this are a 2 or above.`
+        : `${esc(b.name)} is the lowest bracket whose limits this list fits. To fit a lower one,
+           look at: ${holding.map((r) => esc(r.title)).join(', ')}.`}</p>
+      ${b.reasons.map((r) => `<div class="section-head"><h4>${esc(r.title)}</h4>
+          <span class="n">${r.floor > 1 ? `needs ${r.floor}${r.floor < 5 ? '+' : ''}` : 'fine anywhere'}</span></div>
+        <div class="chips">${cards(r.cards)}</div>
+        <p class="faint small">${esc(r.why)}</p>`).join('')}
+      ${b.reasons.some((r) => r.title.includes('combo')) ? ''
+        : '<div class="section-head"><h4>Two-card combos</h4></div>'}
+      <div class="row small">${b.combos_checked
+        ? `<span class="faint">${b.reasons.some((r) => r.title.includes('combo'))
+          ? 'Combos checked with' : 'None found by'} Commander Spellbook.</span>`
+        : `<span class="faint grow">Not checked yet, so the bracket could be higher.</span>
+           <button class="btn small" id="bracketCombos" onclick="ui.checkBracketCombos()">Check combos</button>`}</div>
+      <label class="field mt"><span>Your bracket for this deck</span>
+        <select onchange="ui.setBracket(this.value)">
+          <option value="0">Not set</option>
+          ${Object.entries(b.names).map(([n, name]) =>
+            `<option value="${n}" ${+n === b.yours ? 'selected' : ''}>${n}: ${esc(name)}</option>`).join('')}
+        </select></label>
+      ${b.too_low ? `<p class="small" style="color:var(--bad)">The list has cards bracket ${b.yours}
+        doesn't allow. Tell the table before you play it as one.</p>` : ''}
+      <p class="faint small">Brackets also depend on how you mean to play, so the final call is
+        yours. Deck Lab keeps its suggestions inside the bracket you set.${b.unknown
+          ? ` ${b.unknown} card(s) have no details yet and weren't fully checked.` : ''}
+        Rules from <a href="https://magic.wizards.com/en/formats/commander" target="_blank"
+        rel="noopener">Wizards</a> as of ${esc(b.rules_date)}; Game Changers list from
+        ${esc(b.list_date)}.</p>`);
+  },
+
+  async checkBracketCombos() {
+    const btn = document.getElementById('bracketCombos'), deckId = state.deck.id;
+    btn.disabled = true;
+    btn.textContent = 'Checking…';
+    try { await api(`/api/decks/${deckId}/combos`); }
+    catch (e) {
+      btn.disabled = false;
+      btn.textContent = 'Check combos';
+      return toast(e.message, true);
+    }
+    await this.loadReport(deckId);
+    // Only redraw the window if it's still the one on screen.
+    if (btn.isConnected && state.deck.id === deckId) this.showBracket();
+  },
+
+  async setBracket(value) {
+    const deckId = state.deck.id;
+    try {
+      await api(`/api/decks/${deckId}`, {
+        method: 'PATCH', body: JSON.stringify({ bracket: +value }),
+      });
+    } catch (e) { return toast(e.message, true); }
+    await this.loadReport(deckId);
+    if (document.querySelector('.modal') && state.deck.id === deckId) this.showBracket();
   },
 
   // --------------------------------------------------------------- roles
@@ -374,6 +555,7 @@ const ui = {
       });
       this.closeModal();
       this.loadGames(state.deck.id);
+      this.loadReport(state.deck.id);
     } catch (e) { toast(e.message, true); }
   },
 
@@ -381,6 +563,7 @@ const ui = {
     if (!confirm('Delete this game?')) return;
     await api(`/api/games/${id}`, { method: 'DELETE' });
     this.loadGames(state.deck.id);
+    this.loadReport(state.deck.id);
   },
 
   // -------------------------------------------------------------- combos
@@ -415,6 +598,7 @@ const ui = {
         cards you own first, then the most popular.</div>` : ''}
       <p class="faint small mt">Combo data from
         <a href="https://commanderspellbook.com" target="_blank" rel="noopener">Commander Spellbook</a>.</p>`, 'wide');
+    this.loadReport(deckId);   // the bracket can count these now
   },
 
   async comboAdd(name, owned) {
@@ -1341,6 +1525,7 @@ Deck
         state.deck = d;
         this.renderDeckCards();
         this.renderRoles(d);
+        this.loadReport(d.id);
       });
     }
     if (state.view === 'collection') this.loadCollection(true);
@@ -1924,6 +2109,9 @@ Deck
   },
 
   async uploadCSV(file, mode = '') {
+    // Told apart by content: a backup is a SQLite file whatever it's called.
+    if (await file.slice(0, 15).text() === 'SQLite format 3') return this.askRestore(file);
+    if (await file.slice(0, 4).text() === 'DM1:') return this.openCode(await file.text());
     const fd = new FormData();
     fd.append('file', file);
     toast(`Reading ${file.name}…`);
@@ -2001,13 +2189,72 @@ Deck
     window.location.href = '/api/backup';
   },
 
+  async sendBackup(file, confirmed) {
+    const fd = new FormData();
+    fd.append('file', file);
+    return api(`/api/backup/restore?confirm=${confirmed}`, { method: 'POST', body: fd });
+  },
+
+  async askRestore(file) {
+    let r;
+    try { r = await this.sendBackup(file, false); }
+    catch (e) { return toast(e.message, true); }
+    state.restoreFile = file;
+    const line = (label, x) => `<div class="r"><span>${label}</span>
+      <span>${x.decks} decks, ${x.copies.toLocaleString()} cards</span></div>`;
+    this.modal(`<h3>Restore this backup?</h3>
+      <p class="small muted">${esc(file.name)} will replace everything in the app: collection,
+        decks, games, notes and settings.</p>
+      <div class="breakdown mb">${line('In the backup', r.backup)}${line('In the app now', r.current)}</div>
+      <p class="faint small mb">What you have now is saved first, in your data folder. API keys
+        saved on this computer are kept.</p>
+      <button class="btn primary" id="restoreGo" onclick="ui.restoreBackup()">Replace and restore</button>`);
+  },
+
+  async restoreBackup() {
+    const btn = document.getElementById('restoreGo');
+    btn.disabled = true;
+    btn.textContent = 'Restoring…';
+    try {
+      const r = await this.sendBackup(state.restoreFile, true);
+      this.modal(`<h3>Backup restored</h3>
+        <p class="small muted">${r.decks} decks and ${r.copies.toLocaleString()} cards are back.</p>
+        <p class="faint small mt">Your previous data is in <code>${esc(r.safety_copy)}</code>.
+          To undo this, restore that file.</p>
+        <button class="btn primary mt" onclick="location.reload()">Continue</button>`);
+    } catch (e) {
+      this.closeModal();
+      toast(e.message, true);
+    }
+  },
+
   exportCollection() {
     window.location.href = '/api/collection/export';
+  },
+
+  // --------------------------------------------------------------- theme
+
+  renderThemes() {
+    const now = document.documentElement.dataset.theme || 'slate';
+    document.getElementById('themes').innerHTML = THEMES.map(([id, name, note]) => `
+      <button class="theme-opt" data-theme="${id}" aria-pressed="${id === now}"
+              onclick="ui.setTheme('${id}')">
+        <span class="swatch"><i></i><i></i><i></i></span>
+        <b>${name}</b><span class="faint">${note}</span>
+      </button>`).join('');
+  },
+
+  async setTheme(id) {
+    document.documentElement.dataset.theme = id;
+    this.renderThemes();
+    try { await api('/api/settings', { method: 'POST', body: JSON.stringify({ theme: id }) }); }
+    catch (_) { toast("Couldn't save the theme, so it will reset next time", true); }
   },
 
   // ------------------------------------------------------------- settings
 
   async loadSettings() {
+    this.renderThemes();
     const s = await api('/api/settings');
     document.getElementById('setClaudeModel').value = s.claude_model || '';
     document.getElementById('setGeminiModel').value = s.gemini_model || '';
@@ -2209,6 +2456,11 @@ document.getElementById('collSearch')
 const drop = document.getElementById('drop');
 const fileInput = document.getElementById('csvFile');
 
+document.getElementById('backupFile').addEventListener('change', (e) => {
+  if (e.target.files[0]) ui.askRestore(e.target.files[0]);
+  e.target.value = '';
+});
+
 fileInput.addEventListener('change', (e) => {
   if (e.target.files[0]) ui.uploadCSV(e.target.files[0]);
   e.target.value = '';   // so picking the same file again still counts
@@ -2247,5 +2499,4 @@ api('/api/decks').then((decks) => {
 try { state.alive = new EventSource('/api/alive'); }
 catch (_) { /* no EventSource: the server falls back to its own idle timeout */ }
 
-ui.go('decks');
-ui.checkUpdate(false);
+// start.js opens the first page.

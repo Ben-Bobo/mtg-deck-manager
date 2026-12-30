@@ -9,7 +9,7 @@ or Archidekt exports, keep editable decklists, see which cards are committed whe
 through deck ideas with Claude.
 
 Everything runs on your own machine. The only outbound calls are to Scryfall for
-card details, to GitHub to check for updates, to Commander Spellbook when you ask
+card details and the Game Changers list, to GitHub to check for updates, to Commander Spellbook when you ask
 a deck for its combos (card names only), and — if you add an API key — to
 whichever model you point the Deck Lab at.
 
@@ -77,6 +77,19 @@ and the rest. Star a second legal partner and it joins the first.
 targets. It reads card text by pattern, so it will misjudge some cards; open a
 card to correct it, and the correction applies in every deck.
 
+**Report card** sums up how the deck runs. Consistency comes from 3,000 simulated
+openings, and Balance from the role counts; both get a letter. Speed, bracket and
+results are shown as facts rather than grades. There is no overall score, because
+nothing here can tell whether the cards work together. Click a line for the detail.
+
+**Bracket** is part of the report card: the lowest
+[Commander Bracket](https://magic.wizards.com/en/formats/commander) the list fits,
+and the cards that decide it. It counts Game Changers, fast mana, extra turns, mass
+land denial and, once you press **Check combos**, two-card combos. Intent matters
+too, so you can set the bracket yourself, and Deck Lab will keep to it.
+
+**Tokens** shows the tokens and emblems the deck can make, so you know what to bring.
+
 **Record** logs wins and losses per deck. **Combos** asks
 [Commander Spellbook](https://commanderspellbook.com) which combos the deck has
 and which are one card away, listing cards you already own first.
@@ -101,6 +114,26 @@ printing and finish, and opening a card lets you change how many you own.
 
 **Wishlist** — What all your decks together are short of, plus any cards you add,
 with a total and a TCGplayer link. **Got it** moves a card into the collection.
+
+**Friends** — Trade with, and get advice from, people who also use the app. There is
+no server: one app makes a code (or a `.dmshare` file for long ones), you send it
+however you like, and the other app opens it.
+
+- **Share mine** covers the decks you pick, the cards you want and the ones you could
+  trade. Prices paid, notes and maybeboards are never included. It is a snapshot, so
+  send a new one when things change.
+- Each friend shows what they have that you want and what you have spare that they want.
+- A friend's deck opens next to your own collection, with what you'd need to buy.
+  Suggest cuts and additions, send the code back, and they accept or reject each one.
+- **Lent and borrowed** keeps track of cards. Lent cards don't count as spare.
+
+**Play** — Track a game for two to six players: life, commander damage and tax,
+poison and other counters, tokens, monarch, initiative, day and night, and turns.
+Token suggestions come from the cards in each deck. Every change can be undone, and
+the game survives a refresh. Everyone shares the one screen the app is open on.
+
+Finishing a game logs it, adds it to your decks' records, and updates the standings.
+Share the game's code and friends get it in their logs too.
 
 **Stats** — Totals and value, colour and type distribution, mana curve, rarity,
 top sets, most valuable cards, deepest duplicates, and how much value is sitting
@@ -143,6 +176,12 @@ step 2 as it is written. **Stop** cancels the call, and any error stays on scree
 Keys are stored in your own database alongside everything else, and are never
 sent back to the browser — the Settings form reports only whether one is saved,
 and replaces it when you type a new one.
+
+## Themes
+
+**Settings → Theme** has six: Slate, Plains (light), Island, Swamp, Mountain and
+Forest. To add one, copy a `[data-theme]` block in `static/style.css` and list it in
+`THEMES` in `static/app.js`.
 
 ## Building the installer
 
@@ -214,6 +253,11 @@ URLs at the top of this file.
 | `importer.py` | Reading card files and lists, and merging re-imports |
 | `rules.py` | Commanders and deck legality |
 | `roles.py` | Working out what each card does |
+| `brackets.py` | Commander Bracket floor; update it when Wizards changes the rules |
+| `report.py` | The deck report card |
+| `share.py` | Share codes: making them, and checking ones from friends |
+| `play.py` | Playgroup games and standings |
+| `tokens.py` | Which tokens a deck makes |
 | `combos.py` | Commander Spellbook lookups |
 | `scryfall.py` | Card data fetching and caching |
 | `lab.py` | Deck Lab prompts and suggestion parsing |
@@ -238,6 +282,14 @@ the installed app it is `%LOCALAPPDATA%\DeckManager\collection.db`.
   it can be imported straight back here or taken elsewhere. Binder Type is
   reconstructed from the decks that came from binders, so deck binders survive
   the round trip.
+
+To bring a database backup back, use **Restore from backup** in Settings, or drop
+the `.db` file on the Import screen. It shows what is in the file and asks before
+replacing anything. What you had is saved first as `before-restore-….db` in the data
+folder; the last three are kept.
+
+Downloaded backups leave out your API keys. The `before-restore` copies do contain
+them, so don't share those.
 
 Set `DECKMANAGER_DATA` to keep the database somewhere else.
 
