@@ -2496,7 +2496,16 @@ api('/api/decks').then((decks) => {
 // page does, and the server shuts down a few seconds after the last one drops.
 // A stream rather than a polling timer on purpose: background tabs throttle
 // timers to a crawl, but an open connection stays open.
-try { state.alive = new EventSource('/api/alive'); }
-catch (_) { /* no EventSource: the server falls back to its own idle timeout */ }
+function stayConnected() {
+  try { state.alive = new EventSource('/api/alive'); }
+  catch (_) { /* no EventSource: the server falls back to its own idle timeout */ }
+}
+stayConnected();
+
+// Leaving for another site in the same tab can freeze this page for the Back
+// button rather than close it, stream and all, and the server would run on for
+// a page nobody can see. So hang up on the way out, and reconnect on return.
+window.addEventListener('pagehide', () => { if (state.alive) state.alive.close(); });
+window.addEventListener('pageshow', (e) => { if (e.persisted) stayConnected(); });
 
 // start.js opens the first page.
