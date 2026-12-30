@@ -7,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 
-import paths
+from deckmanager import paths
 
 DB_NAME = "collection.db"
 _local = threading.local()

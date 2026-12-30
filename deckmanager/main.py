@@ -14,8 +14,9 @@ import webbrowser
 
 import uvicorn
 
-import paths
-from app import app, presence
+from deckmanager import paths
+from deckmanager.app import app
+from deckmanager.routes.system import presence
 
 PREFERRED_PORTS = [8000, 8001, 8080, 8765, 8899]
 

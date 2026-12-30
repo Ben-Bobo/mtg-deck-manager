@@ -4,8 +4,8 @@ import json
 
 import httpx
 
-import db
-import scryfall
+from deckmanager import db
+from deckmanager.cards import scryfall
 
 
 def _slim(card):

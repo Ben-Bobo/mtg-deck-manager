@@ -35,8 +35,11 @@ class Page(AppTest):
         self.assertEqual(set(re.findall(r"\bui\.(\w+)\(", js + html)) - defined, set())
 
     def test_no_two_routes_clash(self):
-        seen = [(m, re.sub(r"\{\w+\}", "{}", r.path)) for r in web.app.routes
-                for m in getattr(r, "methods", None) or ()]
+        areas = {id(m.router): m.router for m in vars(web).values()
+                 if hasattr(m, "router") and m is not web.app}
+        seen = [(m, re.sub(r"\{\w+\}", "{}", r.path)) for area in areas.values() for r in area.routes
+                for m in r.methods]
+        self.assertGreater(len(seen), 75)
         self.assertEqual(len(seen), len(set(seen)))
 
 

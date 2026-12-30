@@ -1,5 +1,5 @@
 # Builds dist\DeckManager-Setup.exe. Needs Inno Setup 6; downloads the rest.
-#   powershell -ExecutionPolicy Bypass -File build.ps1
+#   powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 #
 # The app ships as plain source run by python.org's own Python, whose exe is
 # signed by the Python Software Foundation. It used to be a PyInstaller exe,
@@ -10,7 +10,7 @@ param([string]$Iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-Set-Location $PSScriptRoot
+Set-Location (Split-Path $PSScriptRoot)
 
 $pythonUrl = 'https://www.python.org/ftp/python/3.13.17/python-3.13.17-embed-amd64.zip'
 $pythonSha = '9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38'
@@ -43,10 +43,13 @@ Assert-Success 'Installing dependencies'
 # Command-line launchers pip generates. Unused, and unsigned exes.
 if (Test-Path "$out\lib\bin") { Remove-Item "$out\lib\bin" -Recurse -Force }
 
-# Everything but run.py, which is for running from source.
-Get-ChildItem *.py -Exclude run.py | Copy-Item -Destination "$out\app"
-Copy-Item static "$out\app\static" -Recurse
-Set-Content "$out\app\installed.txt" 'Marks an installed copy. See paths.py.' -Encoding Ascii
+Copy-Item deckmanager "$out\app\deckmanager" -Recurse
+Get-ChildItem "$out\app" -Recurse -Directory -Filter __pycache__ | Remove-Item -Recurse -Force
+Copy-Item packaging\launcher.py "$out\app\main.py"
+# Shortcuts, pinned ones included, take their icon from this path.
+New-Item -ItemType Directory "$out\app\static" | Out-Null
+Copy-Item deckmanager\static\icons\icon.ico "$out\app\static\icon.ico"
+Set-Content "$out\app\deckmanager\installed.txt" 'Marks an installed copy. See paths.py.' -Encoding Ascii
 
 # With this file present Python looks only in these folders and ignores any
 # other Python on the machine.
@@ -59,15 +62,15 @@ Assert-Success 'Compiling'
 $oldData = $env:DECKMANAGER_DATA
 $env:DECKMANAGER_DATA = Join-Path $PWD 'build\check-data'
 try {
-    & $python -c "import main, anthropic, uvicorn.protocols.http.h11_impl"
+    & $python -c "import deckmanager.main, anthropic, uvicorn.protocols.http.h11_impl"
     Assert-Success 'Import check'
-    $version = & $python -c "import paths; print(paths.VERSION)"
+    $version = & $python -c "from deckmanager import paths; print(paths.VERSION)"
 } finally { $env:DECKMANAGER_DATA = $oldData }
 
 $unsigned = Get-ChildItem $out -Recurse -Filter *.exe | Where-Object { (Get-AuthenticodeSignature $_.FullName).Status -ne 'Valid' }
 if ($unsigned) { throw "Unsigned exe in the build: $($unsigned.FullName -join ', ')" }
 
-& $Iscc /Q "/DAppVersion=$version" installer.iss
+& $Iscc /Q "/DAppVersion=$version" packaging\installer.iss
 Assert-Success 'Inno Setup'
 $size = (Get-Item dist\DeckManager-Setup.exe).Length / 1MB
 Write-Host ("Built DeckManager-Setup.exe {0} ({1:N1} MB)" -f $version, $size)

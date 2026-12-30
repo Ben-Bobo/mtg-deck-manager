@@ -10,7 +10,7 @@ import time
 
 import httpx
 
-import paths
+from deckmanager import paths
 
 # Change this if the repository is renamed or moved.
 GITHUB_REPO = "Ben-Bobo/mtg-deck-manager"

@@ -13,9 +13,9 @@ import time
 
 import httpx
 
-import combos
-import db
-import scryfall
+from deckmanager import db
+from deckmanager.cards import scryfall
+from deckmanager.decks import combos
 
 RULES_DATE = "2026-12-14"
 NAMES = {1: "Exhibition", 2: "Battlecruiser", 3: "Clash", 4: "High-Power", 5: "Unlimited"}

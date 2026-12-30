@@ -15,9 +15,8 @@ import time
 import uuid
 import zlib
 
-import brackets
-import db
-import rules
+from deckmanager import db
+from deckmanager.decks import brackets, rules
 
 PREFIX = "DM1:"
 MAX_CODE = 2_000_000

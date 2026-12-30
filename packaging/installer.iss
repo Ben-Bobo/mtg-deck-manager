@@ -7,6 +7,8 @@
 #endif
 
 [Setup]
+; Every path below is relative to the project folder, not this one.
+SourceDir=..
 ; Identifies the app across versions so updates replace it. Never change this.
 AppId={{6E0B7C1D-3F52-4C0B-9A57-D2B1F8A4E963}
 AppName=Deck Manager
@@ -24,7 +26,7 @@ DefaultDirName={autopf}\DeckManager
 DisableProgramGroupPage=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-SetupIconFile=static\icon.ico
+SetupIconFile=deckmanager\static\icons\icon.ico
 UninstallDisplayIcon={app}\app\static\icon.ico
 ; The app has no window of its own to close, so an update has to end it.
 CloseApplications=force

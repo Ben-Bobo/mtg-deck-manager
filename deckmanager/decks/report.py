@@ -9,9 +9,9 @@ whether the cards work together.
 import random
 import statistics
 
-import brackets
-import db
-import roles
+from deckmanager import db
+from deckmanager.cards import roles
+from deckmanager.decks import brackets
 
 GAMES = 3000
 LAST_TURN = 12

@@ -11,7 +11,7 @@ import time
 
 import httpx
 
-import db
+from deckmanager import db
 
 API = "https://api.scryfall.com"
 HEADERS = {
@@ -245,7 +245,7 @@ def _run(ids):
 
 def _detect_commanders():
     """Fill in a commander for any deck that doesn't have one yet."""
-    import importer
+    from deckmanager.cards import importer
 
     decks = db.query(
         """SELECT d.id FROM decks d

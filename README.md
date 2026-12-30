@@ -180,8 +180,8 @@ and replaces it when you type a new one.
 ## Themes
 
 **Settings → Theme** has six: Slate, Plains (light), Island, Swamp, Mountain and
-Forest. To add one, copy a `[data-theme]` block in `static/style.css` and list it in
-`THEMES` in `static/app.js`.
+Forest. To add one, copy a `[data-theme]` block in `deckmanager/static/css/style.css` and list it in
+`THEMES` in `deckmanager/static/js/app.js`.
 
 ## Building the installer
 
@@ -189,7 +189,7 @@ Pushing a tag builds and publishes automatically. To build locally on Windows,
 install [Inno Setup 6](https://jrsoftware.org/isdl.php) and run:
 
 ```bash
-powershell -ExecutionPolicy Bypass -File build.ps1
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
 ```
 
 That writes `dist/DeckManager-Setup.exe`. Python isn't needed: the script
@@ -204,7 +204,7 @@ The installer itself is still unsigned, which is why SmartScreen asks about it.
 
 The libraries are pinned by hash in `requirements.lock`, so a release contains
 only the changes made on purpose. After changing `requirements.txt`, or to pick
-up library updates, regenerate it with the same Python version as `build.ps1`,
+up library updates, regenerate it with the same Python version as `packaging/build.ps1`,
 on Windows:
 
 ```bash
@@ -214,7 +214,7 @@ pip-compile --generate-hashes --upgrade --output-file requirements.lock requirem
 
 ## Releasing a new version
 
-1. Bump `VERSION` in `paths.py`.
+1. Bump `VERSION` in `deckmanager/paths.py`.
 2. Commit and push.
 3. Tag it and push the tag:
 
@@ -237,35 +237,36 @@ On startup the app requests
 compares the returned tag against its own `VERSION`, and shows a banner if the
 release is newer. It is cached for an hour and fails silently when offline.
 
-If you rename the repository, update `GITHUB_REPO` in `updates.py` and the badge
+If you rename the repository, update `GITHUB_REPO` in `deckmanager/updates.py` and the badge
 URLs at the top of this file.
 
 ## Files
 
-| File | Purpose |
+| Path | Purpose |
 | --- | --- |
-| `main.py` | Entry point for the installed app |
-| `run.py` | Entry point when running from source |
-| `app.py` | HTTP routes |
-| `db.py` | SQLite schema, migrations, and queries |
-| `paths.py` | Version, and where files live |
-| `updates.py` | GitHub release check |
-| `importer.py` | Reading card files and lists, and merging re-imports |
-| `rules.py` | Commanders and deck legality |
-| `roles.py` | Working out what each card does |
-| `brackets.py` | Commander Bracket floor; update it when Wizards changes the rules |
-| `report.py` | The deck report card |
-| `share.py` | Share codes: making them, and checking ones from friends |
-| `play.py` | Playgroup games and standings |
-| `tokens.py` | Which tokens a deck makes |
-| `combos.py` | Commander Spellbook lookups |
-| `scryfall.py` | Card data fetching and caching |
-| `lab.py` | Deck Lab prompts and suggestion parsing |
-| `static/` | The web interface |
-| `build.ps1` | Builds the installer |
+| `run.py` | Starts the app from source |
+| `deckmanager/app.py` | Puts the web app together |
+| `deckmanager/main.py` | Entry point for the installed app |
+| `deckmanager/db.py` | SQLite schema, migrations, backup and queries |
+| `deckmanager/paths.py` | Version, and where files live |
+| `deckmanager/updates.py` | GitHub release check |
+| `deckmanager/routes/` | The HTTP API, one file per area |
+| `deckmanager/cards/` | Scryfall lookups, importing, roles, tokens |
+| `deckmanager/decks/` | Legality, brackets, combos, report card, Deck Lab |
+| `deckmanager/social/` | Share codes, playgroup games and standings |
+| `deckmanager/static/` | The web interface |
+| `packaging/` | Builds the installer |
+| `tests/` | Automated tests; they never go online or open your collection |
 | `requirements.lock` | Exact library versions the build ships |
-| `installer.iss` | Inno Setup installer config |
-| `.github/workflows/build.yml` | CI build and release |
+| `data/` | Your collection when running from source; not in git |
+
+## Tests
+
+```bash
+python -m unittest discover -s tests -t .
+```
+
+GitHub runs these on every push, before building the installer.
 
 ## Backing up
 

@@ -2,9 +2,18 @@
 
 import re
 
-import db
+from deckmanager import db
 
 WUBRG = "WUBRG"
+
+# A maybeboard card is a candidate, not part of the deck. It lives in the same
+# table so it keeps its printing and quantity, but it is excluded everywhere
+# the question is "what is in this deck": size, stats, legality, exports, the
+# buy list, and which copies you have committed. One spelling, used by every
+# query that has to make that distinction.
+MAYBE = "maybe"
+NOT_MAYBE = "COALESCE(dc.category, '') != 'maybe'"
+NOT_MAYBE_BARE = "COALESCE(category, '') != 'maybe'"
 
 # format -> (deck size, exact size or a minimum, copies of one card allowed)
 FORMATS = {"commander": (100, True, 1)}

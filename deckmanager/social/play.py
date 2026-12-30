@@ -2,10 +2,9 @@
 
 import json
 
-import brackets
-import db
-import rules
-import share
+from deckmanager import db
+from deckmanager.decks import brackets, rules
+from deckmanager.social import share
 
 
 def _known(match):

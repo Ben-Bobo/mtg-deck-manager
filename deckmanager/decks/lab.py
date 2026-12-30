@@ -22,10 +22,9 @@ import re
 import anthropic
 import httpx
 
-import db
-import report
-import roles
-import rules
+from deckmanager import db
+from deckmanager.cards import roles
+from deckmanager.decks import report, rules
 
 BASICS = {"Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"}
 

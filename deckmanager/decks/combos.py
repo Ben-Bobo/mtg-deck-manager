@@ -8,8 +8,8 @@ import re
 
 import httpx
 
-import db
-import rules
+from deckmanager import db
+from deckmanager.decks import rules
 
 API = "https://backend.commanderspellbook.com/find-my-combos"
 PAGE = "https://commanderspellbook.com/combo/"

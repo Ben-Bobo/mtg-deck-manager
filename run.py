@@ -34,7 +34,7 @@ def main():
     if not args.no_browser:
         webbrowser.open(url)
 
-    uvicorn.run("app:app", host=args.host, port=args.port, log_level="warning")
+    uvicorn.run("deckmanager.app:app", host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

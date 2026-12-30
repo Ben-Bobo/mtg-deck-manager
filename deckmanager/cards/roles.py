@@ -8,7 +8,7 @@ card_roles, always wins over the guess.
 import json
 import re
 
-import db
+from deckmanager import db
 
 # Rough Commander starting points, not rules.
 TARGETS = {"lands": 36, "ramp": 10, "draw": 10, "removal": 10, "wipe": 3}

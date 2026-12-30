@@ -15,7 +15,7 @@ import csv
 import io
 import re
 
-import db
+from deckmanager import db
 
 APP_BINDER = "Added in app"
 

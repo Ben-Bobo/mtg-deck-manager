@@ -20,7 +20,7 @@ VERSION = "1.8.0"
 # to have the app tell people when a newer build is available. Empty disables it.
 UPDATE_MANIFEST_URL = ""
 
-# build.ps1 puts this marker beside the code in the copy it packages.
+# build.ps1 puts this marker beside this file in the copy it packages.
 INSTALLED = (Path(__file__).parent / "installed.txt").exists()
 
 # Resolved once and reused; set_data_dir() clears it. _note carries the reason
@@ -44,7 +44,7 @@ def default_data_dir() -> Path:
         else:
             base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
         return base / "DeckManager"
-    return Path(__file__).parent / "data"
+    return Path(__file__).parent.parent / "data"
 
 
 def config_file() -> Path:

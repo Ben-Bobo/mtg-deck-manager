@@ -22,9 +22,11 @@ os.environ["DECKMANAGER_DATA"] = _fallback.name
 import httpx  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-import app as web  # noqa: E402
-import brackets, combos, db, importer, paths, play, report  # noqa: E401,E402,F401
-import roles, rules, scryfall, share, tokens, updates  # noqa: E401,E402,F401
+from deckmanager import app as web  # noqa: E402
+from deckmanager import db, paths  # noqa: E402
+from deckmanager.cards import importer, roles, scryfall  # noqa: E402,F401
+from deckmanager.decks import brackets, combos, report  # noqa: E402,F401
+from deckmanager.social import share  # noqa: E402,F401
 
 
 def _card(name, type_line, text="", cmc=0, identity="", **more):
