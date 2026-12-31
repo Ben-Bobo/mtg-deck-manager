@@ -421,6 +421,19 @@
       </div>
 
       <div class="panel mt" style="max-width:600px">
+        <div class="eyebrow">App window</div>
+        <label class="row">
+          <input type="checkbox" id="setOpenTab" style="width:auto"
+                 onchange="ui.setOpenIn(this)"> Open in a browser tab instead
+        </label>
+        <p class="small muted mt">
+          Deck Manager normally opens in its own window, using Edge or Chrome. Turn
+          this on to use a tab in your default browser. It applies the next time you
+          start the app.
+        </p>
+      </div>
+
+      <div class="panel mt" style="max-width:600px">
         <div class="eyebrow">Claude API key</div>
         <p class="small muted mb">
           With a key from <a href="https://console.anthropic.com/settings/keys"

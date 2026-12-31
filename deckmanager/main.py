@@ -1,7 +1,7 @@
 """Entry point for the installed app, started by the Start menu shortcut.
 
 It differs from run.py in that it finds a free port instead of failing when
-8000 is taken, and stops by itself once the last page is closed.
+one is taken, and stops by itself once the last page is closed.
 """
 
 import io
@@ -10,15 +10,15 @@ import socket
 import sys
 import threading
 import time
-import webbrowser
 
 import uvicorn
 
-from deckmanager import paths
+from deckmanager import paths, window
 from deckmanager.app import app
 from deckmanager.routes.system import presence
 
-PREFERRED_PORTS = [8000, 8001, 8080, 8765, 8899]
+# On port 80 the address needs no number.
+PREFERRED_PORTS = [80, 8000, 8001, 8080, 8765, 8899]
 
 # Seconds with no page open before the server stops. Long enough to ride out a
 # reload or a click through to another page, short enough that closing the tab
@@ -45,28 +45,34 @@ def ensure_std_streams():
         sys.stdin = io.StringIO("")
 
 
+def is_free(port):
+    # Browsers may try the IPv6 loopback first, so another program there would
+    # get our page's requests.
+    for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as probe:
+                probe.settimeout(0.2)
+                if probe.connect_ex((host, port)) == 0:
+                    return False
+        except OSError:  # no IPv6 on this machine
+            pass
+    # Windows can hold a port back with nothing answering on it.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
 def free_port():
     for port in PREFERRED_PORTS:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            if probe.connect_ex(("127.0.0.1", port)) != 0:
-                return port
+        if is_free(port):
+            return port
     # Everything preferred was busy, so let the OS pick one.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
-
-
-def open_when_ready(url, port):
-    """Wait for the server to accept connections, then open a browser."""
-    for _ in range(100):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            if probe.connect_ex(("127.0.0.1", port)) == 0:
-                break
-        time.sleep(0.1)
-    try:
-        webbrowser.open(url)
-    except Exception:  # noqa: BLE001 - headless or no default browser
-        pass
 
 
 def watch_for_empty(server):
@@ -106,16 +112,16 @@ def watch_for_empty(server):
 def main():
     ensure_std_streams()
     port = free_port()
-    url = f"http://127.0.0.1:{port}"
+    url = window.address(port)
 
     # flush=True matters: a console window otherwise stays blank
     # until the buffer fills, which looks like a hang.
     print(f"\n  Deck Manager {paths.VERSION}", flush=True)
     print(f"  Open {url} in your browser if it doesn't appear on its own.", flush=True)
     print(f"  Your data is saved in {paths.data_dir()}", flush=True)
-    print("  Closing the browser tab stops it.\n", flush=True)
+    print("  Closing its window or tab stops it.\n", flush=True)
 
-    threading.Thread(target=open_when_ready, args=(url, port), daemon=True).start()
+    threading.Thread(target=window.show_when_ready, args=(url, port), daemon=True).start()
 
     server = uvicorn.Server(
         uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")

@@ -2253,9 +2253,21 @@ Deck
 
   // ------------------------------------------------------------- settings
 
+  async setOpenIn(box) {
+    const open_in = box.checked ? 'tab' : 'window';
+    try {
+      await api('/api/settings', { method: 'POST', body: JSON.stringify({ open_in }) });
+      toast(`Next time, the app opens in ${box.checked ? 'a browser tab' : 'its own window'}`);
+    } catch (e) {
+      box.checked = !box.checked;
+      toast(e.message, true);
+    }
+  },
+
   async loadSettings() {
     this.renderThemes();
     const s = await api('/api/settings');
+    document.getElementById('setOpenTab').checked = s.open_in === 'tab';
     document.getElementById('setClaudeModel').value = s.claude_model || '';
     document.getElementById('setGeminiModel').value = s.gemini_model || '';
     document.getElementById('setEndpoint').value = s.local_endpoint || '';

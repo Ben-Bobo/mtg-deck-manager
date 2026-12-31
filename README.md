@@ -37,7 +37,8 @@ pip install -r requirements.txt
 python run.py
 ```
 
-Then open <http://localhost:8000>.
+It opens in its own window, at <http://deckmanager.localhost:8000>. To use a tab in
+your default browser instead, change **App window** in Settings.
 
 ## First run
 
@@ -247,6 +248,7 @@ URLs at the top of this file.
 | `run.py` | Starts the app from source |
 | `deckmanager/app.py` | Puts the web app together |
 | `deckmanager/main.py` | Entry point for the installed app |
+| `deckmanager/window.py` | The app's address, and opening its window or tab |
 | `deckmanager/db.py` | SQLite schema, migrations, backup and queries |
 | `deckmanager/paths.py` | Version, and where files live |
 | `deckmanager/updates.py` | GitHub release check |
@@ -296,7 +298,7 @@ Set `DECKMANAGER_DATA` to keep the database somewhere else.
 
 ## Troubleshooting
 
-**Port already in use** — the bundled app tries 8000, 8001, 8080, 8765, and 8899
+**Port already in use** — the bundled app tries 80, 8000, 8001, 8080, 8765, and 8899
 before asking the OS for a free one. From source, use `python run.py --port 8001`.
 
 **Cards stuck without details** — click **Look up missing** on the Import screen.
